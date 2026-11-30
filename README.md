@@ -18,6 +18,8 @@ on-disk file format from publicly available files, writes it up as
 a specification, and ships a Rust parser so that the accounting
 data a business has already paid for stays accessible.
 
+If OpenQBW is useful to you, starring the repo helps other people find it.
+
 ## Status
 
 OpenQBW is in active development. The current code can:
