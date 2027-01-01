@@ -1519,6 +1519,12 @@ fn warning_values(kind: &WarningKind) -> Vec<(String, u64)> {
         WarningKind::OpaquePages { opaque, extent, .. } => {
             vec![(code.into(), *opaque), (format!("{code}_extent"), *extent)]
         }
+        WarningKind::CompressedPages {
+            compressed, extent, ..
+        } => vec![
+            (code.into(), *compressed),
+            (format!("{code}_extent"), *extent),
+        ],
         WarningKind::KeystreamUnverifiedPages { pages, decoded, .. }
         | WarningKind::LowConfidenceSectorPages { pages, decoded, .. } => {
             vec![(code.into(), *pages), (format!("{code}_decoded"), *decoded)]
@@ -1573,6 +1579,7 @@ fn collect_records(reader: &Reader) -> Result<Records> {
         "line_items",
         &[
             "opaque_pages",
+            "compressed_pages",
             "records_outside_live_rows",
             "line_items_not_read",
             "undecoded_values",
