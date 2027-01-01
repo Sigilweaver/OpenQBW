@@ -66,6 +66,12 @@ line-item value layout in section 5.2 and the open questions in section 8.
   Python) instead of partial rows. See
   [#60](https://github.com/Sigilweaver/OpenQBW/issues/60) and
   [#22](https://github.com/Sigilweaver/OpenQBW/issues/22).
+- Compressed long values (attachments, for example) are not extracted. A
+  long-value page is reported as `compressed_pages`, not as opaque, when a zlib
+  stream in its first 512-byte sector can be checked: it ends there with a
+  valid checksum, or decodes cleanly for at least 256 bytes to the end of the
+  sector. Other compressed data, such as the later pages of a long stream, is
+  still reported opaque.
 
 ## Non-goals
 
@@ -199,6 +205,7 @@ the names are the warning codes (`records_outside_live_rows`,
 `line_items_not_read`, `unattributed_records`, `header_rows_without_id`,
 `invalid_root_pages`, `keystream_unverified_pages`,
 `low_confidence_sector_pages`, `unconfirmed_directory_pages`, `opaque_pages`,
+`compressed_pages`,
 `undecoded_values`, `sector_boundary_anchors`, `attribution_gap`) plus `headers.duplicate_header_ids` and
 `headers.duplicate_header_ids_conflicting_types`. Each scan's usual counts
 are written even when zero. The totals a count is out of (`..._decoded`,

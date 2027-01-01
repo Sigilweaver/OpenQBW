@@ -289,6 +289,13 @@ pub(crate) fn scan_lineitems(
             extent: opaque.extent,
         }));
     }
+    if opaque.compressed > 0 {
+        scan.warnings
+            .push(Warning::new(WarningKind::CompressedPages {
+                compressed: opaque.compressed,
+                extent: opaque.extent,
+            }));
+    }
     let (mut outside_live_rows, mut other_quantity, mut sector_boundary_anchors) =
         (0u64, 0u64, 0u64);
     for_each_extent_page(
@@ -1362,6 +1369,23 @@ mod tests {
             page[0xFF2] = b'E';
         }
         crate::testutil::sealed_store(b)
+    }
+
+    #[test]
+    fn compressed_long_value_pages_do_not_trip_the_guard() {
+        let mut b = vec![0u8; 4096];
+        for pn in 1..=10u64 {
+            let page = crate::testutil::long_value_page(pn);
+            b.extend(crate::testutil::encode_e_page(pn, 0x5a, 7, &page));
+        }
+        let store = crate::testutil::sealed_store(b);
+        let model = crate::testutil::lenient_model(&store);
+        let scan = scan_lineitems(&store, &model, None, &ReadOptions::strict()).unwrap();
+        assert!(scan.warnings.iter().any(|w| w.kind
+            == WarningKind::CompressedPages {
+                compressed: 10,
+                extent: 10
+            }));
     }
 
     #[test]

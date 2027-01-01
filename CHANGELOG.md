@@ -15,11 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Error::Backup`, `BackupFailure` and `ErrorKind::Backup` report a QBB backup
   that cannot be unpacked: damaged container, missing stream, unsupported
   compression, invalid zlib data, over-limit size, failed allocation.
+- `WarningKind::CompressedPages` (`compressed_pages`) counts long-value pages
+  recognised as holding a zlib stream. The stream is not extracted.
 - `ReadOptions::max_backup_bytes` and `with_max_backup_bytes` set the limit on
   the inflated company file (default 1 GiB).
 
 ### Changed
 
+- Long-value pages whose zlib stream can be checked in the first 512-byte
+  sector are no longer counted as opaque, so they no longer push a file towards the half-opaque limit at which
+  `line_items()` returns `Error::ContentOpaque`.
 - `CITATION.cff` identifies the Zenodo concept DOI (10.5281/zenodo.20470596),
   which resolves to the latest archived version, instead of the DOI of the
   0.1.1 version record.

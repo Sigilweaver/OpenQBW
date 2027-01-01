@@ -192,6 +192,15 @@ pub enum WarningKind {
         /// All `E` pages.
         extent: u64,
     },
+    /// Long-value `E` pages that look random and hold a zlib stream. They
+    /// are not counted as opaque. The stream is not extracted.
+    #[non_exhaustive]
+    CompressedPages {
+        /// Pages recognised.
+        compressed: u64,
+        /// All `E` pages.
+        extent: u64,
+    },
     /// Pages decoded with a keystream no check confirmed. Records read from
     /// them carry [`RecordFlag::KeystreamUnverified`].
     #[non_exhaustive]
@@ -293,6 +302,7 @@ impl WarningKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OpaquePages { .. } => "opaque_pages",
+            Self::CompressedPages { .. } => "compressed_pages",
             Self::KeystreamUnverifiedPages { .. } => "keystream_unverified_pages",
             Self::LowConfidenceSectorPages { .. } => "low_confidence_sector_pages",
             Self::UnconfirmedDirectoryPages { .. } => "unconfirmed_directory_pages",
@@ -330,6 +340,11 @@ impl fmt::Display for Warning {
             WarningKind::OpaquePages { opaque, extent } => write!(
                 f,
                 "{opaque} of {extent} data pages are opaque and were not decoded"
+            ),
+            WarningKind::CompressedPages { compressed, extent } => write!(
+                f,
+                "{compressed} of {extent} data pages hold compressed long values; they are not \
+                 counted as opaque and their compressed values are not extracted"
             ),
             WarningKind::KeystreamUnverifiedPages { pages, decoded } => write!(
                 f,

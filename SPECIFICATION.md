@@ -556,6 +556,30 @@ What is not established:
   alone, and the content-based cross-check agrees with it on 0.3% of pages;
   line items turn up in 130 tables.
 
+### 5.3 Long-value pages
+
+After the per-sector additive layer is removed, a data page's 512-byte sectors
+are still stored circularly rotated. On sector 0 the rotation can be read from
+the page itself: the page number (u32 LE) is the first field of the page
+header, so the logical sector starts where those four bytes are and wraps
+round. In that un-rotated sector, header byte 16 is `0x04`, byte 17 is the
+page kind and the u32 at offset 24 is the owner table id. This header frame
+and the rotation were first described in opensqlanywhere#16 (pete-green) and
+reproduced there on SQL Anywhere 11 files (SmithJesko). The basis for using
+them here is this project's own check on public SQL Anywhere 17 files, below.
+
+Kind `0x14` pages hold long values. On two public Enterprise-era files
+(`flags_06` `0x29`), with this reader's decoding, 219 of 580 and 353 of 1568
+high-entropy data pages have the page number, `04 14` at offset 16 in
+un-rotated sector 0. A zlib stream there passes the check on 56 and 49 of them:
+it ends with a valid checksum, or decodes without error for at least 256 bytes
+up to the end of the sector. Only these are counted as `compressed_pages`
+instead of opaque.
+
+Not established: the rotation of the other sectors from the page alone, and
+therefore the contents of a long value that leaves sector 0. Continuation
+pages of a long stream have no zlib header and stay opaque.
+
 ## 6. Slotted catalog pages
 
 Deobfuscated catalog pages follow the classic SAP SQL Anywhere

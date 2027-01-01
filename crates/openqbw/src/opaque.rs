@@ -6,17 +6,20 @@
 //! pages within the same 8-page block - which decode normally - cannot
 //! "lend" their `bv` either. The most likely interpretation is that these
 //! pages carry compressed or separately-encrypted blobs managed by the
-//! SA17 long-data / overflow subsystem, stored verbatim alongside ordinary
-//! AP-encoded pages.
+//! SA17 long-data / overflow subsystem.
 //!
 //! This module provides an explicit predicate so the verify pipeline can:
 //!
 //! 1. Account for them as a known sub-class rather than "decode failed";
 //! 2. Skip them in line-item / header scans, preventing spurious anchor
 //!    hits from random bytes.
+//!
+//! One kind of high-entropy page is recognised and counted apart: a long-value
+//! page holding a zlib stream (see [`is_compressed_long_value`]).
 
 use crate::decode::decode_page;
-use opensqlany::{ApModel, PageStore, PageType};
+use flate2::{Decompress, FlushDecompress, Status};
+use opensqlany::{ApModel, PageStore, PageType, SECTOR_SIZE};
 
 const TRAILER_START: usize = 0xFF0;
 
@@ -62,6 +65,65 @@ pub fn is_opaque_high_entropy(plain_page: &[u8]) -> bool {
     shannon_entropy(&plain_page[..TRAILER_START]) >= OPAQUE_ENTROPY_THRESHOLD
 }
 
+/// Page header bytes 16 and 17 of a long-value page.
+const LONG_VALUE_HEADER: [u8; 2] = [0x04, 0x14];
+
+/// Compressed bytes a zlib stream cut off by the end of the sector must
+/// decode without error. Of 200,000 random inputs behind a zlib header, none
+/// got this far.
+const MIN_CUT_STREAM: usize = 256;
+
+/// `true` if `data` starts with a zlib stream that ends with a valid checksum,
+/// or that runs off the end of `data` after at least [`MIN_CUT_STREAM`] bytes
+/// without a decode error.
+fn inflates(data: &[u8]) -> bool {
+    let mut z = Decompress::new(true);
+    let mut out = [0u8; 4096];
+    loop {
+        let before = (z.total_in(), z.total_out());
+        // `total_in` never exceeds the input length, so the slice is in range.
+        let rest = &data[before.0 as usize..];
+        match z.decompress(rest, &mut out, FlushDecompress::None) {
+            // Not a stream: the caller keeps the page counted as opaque.
+            Err(_) => return false,
+            Ok(Status::StreamEnd) => return true,
+            Ok(_) if (z.total_in(), z.total_out()) == before => {
+                return rest.is_empty() && data.len() >= MIN_CUT_STREAM;
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+/// `true` if sector 0 of the decoded page `pn` is the start of a long-value
+/// page holding a zlib stream.
+///
+/// The sector is stored rotated. The logical page starts where the page number
+/// (u32 LE) is, has [`LONG_VALUE_HEADER`] at offset 16, and wraps to the start
+/// of the sector. Only sector 0 is read, since it is the only sector whose
+/// rotation the page itself gives.
+///
+/// This does not mean the rest of the page decoded correctly, and nothing is
+/// extracted from it.
+fn is_compressed_long_value(pn: u64, plain_page: &[u8]) -> bool {
+    let (Ok(pn), Some(stored)) = (u32::try_from(pn), plain_page.first_chunk::<SECTOR_SIZE>())
+    else {
+        return false;
+    };
+    let pn = pn.to_le_bytes();
+    (0..SECTOR_SIZE).any(|start| {
+        let mut sector = *stored;
+        sector.rotate_left(start);
+        sector[..4] == pn
+            && sector[16..18] == LONG_VALUE_HEADER
+            && (18..SECTOR_SIZE - 1).any(|i| {
+                sector[i] == 0x78
+                    && matches!(sector[i + 1], 0x01 | 0x5e | 0x9c | 0xda)
+                    && inflates(&sector[i..])
+            })
+    })
+}
+
 /// Share of `E` pages above which a file is treated as unreadable content
 /// (for example a password-protected file) rather than a readable file with
 /// a few opaque blobs. Not measured on a corpus.
@@ -71,8 +133,11 @@ pub const OPAQUE_FILE_FRACTION: f64 = 0.5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) struct OpaqueCount {
-    /// `E` pages whose body is indistinguishable from random bytes.
+    /// `E` pages whose body is indistinguishable from random bytes, other
+    /// than those counted in `compressed`.
     pub(crate) opaque: u64,
+    /// High-entropy `E` pages recognised as compressed long values.
+    pub(crate) compressed: u64,
     /// All `E` pages.
     pub(crate) extent: u64,
 }
@@ -92,6 +157,7 @@ impl OpaqueCount {
 pub(crate) fn count_opaque_pages(store: &PageStore, model: &ApModel) -> crate::Result<OpaqueCount> {
     let mut c = OpaqueCount {
         opaque: 0,
+        compressed: 0,
         extent: 0,
     };
     for pn in 1..store.page_count() {
@@ -104,12 +170,10 @@ pub(crate) fn count_opaque_pages(store: &PageStore, model: &ApModel) -> crate::R
         c.extent += 1;
         // A page no decoder can read is opaque. The line-item scan decodes
         // the same page and reports the decode error itself.
-        let readable = match decode_page(store, model, pn) {
-            Ok(d) => !is_opaque_high_entropy(d.bytes()),
-            Err(_) => false,
-        };
-        if !readable {
-            c.opaque += 1;
+        match decode_page(store, model, pn) {
+            Ok(d) if !is_opaque_high_entropy(d.bytes()) => {}
+            Ok(d) if is_compressed_long_value(pn, d.bytes()) => c.compressed += 1,
+            _ => c.opaque += 1,
         }
     }
     Ok(c)
@@ -118,6 +182,7 @@ pub(crate) fn count_opaque_pages(store: &PageStore, model: &ApModel) -> crate::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::encode_e_page;
 
     #[test]
     fn all_zeros_is_not_opaque() {
@@ -151,7 +216,11 @@ mod tests {
 
     #[test]
     fn mostly_opaque_needs_more_than_half() {
-        let c = |opaque, extent| OpaqueCount { opaque, extent };
+        let c = |opaque, extent| OpaqueCount {
+            opaque,
+            compressed: 0,
+            extent,
+        };
         assert!(!c(0, 0).mostly_opaque());
         assert!(!c(5, 10).mostly_opaque());
         assert!(c(6, 10).mostly_opaque());
@@ -161,28 +230,6 @@ mod tests {
     fn short_slice_does_not_panic() {
         let raw = [0u8; 100];
         assert!(!is_opaque_high_entropy(&raw));
-    }
-
-    /// Encode `plain[..0xFF0]` as an AP-ciphered `E` page: per sector,
-    /// `stored = plain + base + i * step` with `base = bv + pn + si - bias`.
-    fn encode_e_page(pn: u64, bv: u8, step: u8, plain: &[u8]) -> Vec<u8> {
-        let bias = (pn % 16) as u8 / 2 * 4;
-        let mut out = vec![0u8; 4096];
-        for si in 0..8usize {
-            let off = si * 512;
-            let end = if si == 7 { TRAILER_START } else { off + 512 };
-            let base = bv
-                .wrapping_add(pn as u8)
-                .wrapping_add(si as u8)
-                .wrapping_sub(bias);
-            for i in off..end {
-                out[i] = plain[i]
-                    .wrapping_add(base)
-                    .wrapping_add(((i - off) as u8).wrapping_mul(step));
-            }
-        }
-        out[0xFF2] = b'E';
-        out
     }
 
     #[test]
@@ -202,6 +249,47 @@ mod tests {
         let model = crate::testutil::lenient_model(&store);
         let c = count_opaque_pages(&store, &model).unwrap();
         assert_eq!((c.opaque, c.extent), (0, 4));
+    }
+
+    #[test]
+    fn compressed_long_value_pages_are_counted_apart() {
+        use crate::testutil::{long_value_page, noise};
+        let mut bytes = vec![0u8; 4096];
+        for pn in 1..=4u64 {
+            bytes.extend(encode_e_page(pn, 0x5a, 7, &long_value_page(pn)));
+        }
+        bytes.extend(encode_e_page(5, 0x5a, 7, &noise(5)));
+        let store = crate::testutil::sealed_store(bytes);
+        let model = crate::testutil::lenient_model(&store);
+        let c = count_opaque_pages(&store, &model).unwrap();
+        assert_eq!((c.compressed, c.opaque, c.extent), (4, 1, 5));
+    }
+
+    #[test]
+    fn long_value_test_needs_page_number_header_and_stream() {
+        use crate::testutil::{long_value_page, noise};
+        let page = long_value_page(9);
+        assert!(is_compressed_long_value(9, &page));
+        assert!(!is_compressed_long_value(10, &page), "other page number");
+        assert!(!is_compressed_long_value(9, &noise(9)));
+        assert!(!is_compressed_long_value(9, &page[..100]), "short slice");
+        // The synthetic sector starts at offset 101 of the stored sector.
+        let mut other_kind = page.clone();
+        other_kind[101 + 17] = 0x13;
+        assert!(!is_compressed_long_value(9, &other_kind));
+        let mut no_stream = page.clone();
+        no_stream[101 + 40] = 0;
+        assert!(!is_compressed_long_value(9, &no_stream));
+    }
+
+    #[test]
+    fn cut_off_stream_needs_enough_clean_bytes() {
+        let stream = crate::testutil::zlib(&crate::testutil::noise(1)[..600]);
+        assert!(inflates(&stream));
+        assert!(inflates(&stream[..MIN_CUT_STREAM]));
+        assert!(!inflates(&stream[..MIN_CUT_STREAM - 1]));
+        // A bad block type right after the zlib header.
+        assert!(!inflates(&[0x78, 0x9c, 0x07, 0x00]));
     }
 
     #[test]
