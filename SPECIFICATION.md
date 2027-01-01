@@ -611,7 +611,9 @@ more than one name is not used.
 Of the 229,543 records read from the 114 files, 229,508 are on
 `abmc_audit_lineitem` pages, 30 are on pages with no known owner and 5 are on
 `abmc_invoice_lineitem` pages. So `line_items()` and `transactions()` return
-audit history, which keeps earlier versions of a transaction's lines. How the
+audit history. The table's constraint row starts
+`abmc_audit_lineitem UNIQUE (transaction_id,revis`, which is why it is read as
+keeping more than one revision of a transaction's lines. How the
 audit rows relate to the current `abmc_*_header` and `abmc_*_lineitem` rows is
 not established, and the reader does not decode those.
 

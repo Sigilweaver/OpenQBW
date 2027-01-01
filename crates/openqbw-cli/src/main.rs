@@ -1065,9 +1065,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
             date_source         TEXT NOT NULL,
             -- Comma-separated record flags; empty when none.
             flags               TEXT NOT NULL,
-            -- Position-based, unverified attribution (see
-            -- meta.source_table_attribution). NULL when the line's page is
-            -- not attributed to a table.
+            -- The table that owns the line's page, from the page header (see
+            -- meta.source_table_attribution). NULL when it cannot be read.
             source_table        TEXT,
             page_number         INTEGER NOT NULL,
             page_offset         INTEGER NOT NULL,

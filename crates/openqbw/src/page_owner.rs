@@ -69,7 +69,7 @@ fn owner_id(pn: u64, plain_page: &[u8]) -> Option<u32> {
 /// Owner id to table name.
 #[derive(Debug, Default)]
 pub(crate) struct OwnerTables {
-    /// `None` for an id that `SYSTABLE` rows give to more than one name.
+    /// `None` for an id that catalog rows give to more than one name.
     names: BTreeMap<u32, Option<String>>,
 }
 
