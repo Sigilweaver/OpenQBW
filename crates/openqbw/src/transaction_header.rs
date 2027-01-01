@@ -7,6 +7,11 @@
 //! in the slot by `TxnDate` (u32 LE days since 1981-01-01) and an
 //! internal counter (u32 LE).
 //!
+//! On the files where the anchors' pages have been identified, they sit in
+//! `abmc_audit_lineitem` (the audit trail) and not in a `*_header` table, so
+//! the table selection below and `source_table` are wrong there. See
+//! `SPECIFICATION.md` section 5.3.
+//!
 //! This scanner is deliberately conservative: it extracts only the
 //! QB-ID and a candidate date/counter pair. Richer field maps (memo,
 //! customer, total, etc.) are not read.

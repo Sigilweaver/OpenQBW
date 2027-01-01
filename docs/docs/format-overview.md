@@ -51,7 +51,9 @@ attribution at the page level.
 QuickBooks stores each business object (invoice, line item, ...)
 as a row in an `abmc_*` table. OpenQBW's `lineitem.rs` and
 `transaction_header.rs` modules know the row layouts for the
-key tables.
+key tables. On the files checked, both modules in fact match rows of the
+audit trail (`abmc_audit_lineitem`), which keeps earlier versions of lines;
+see section 5.3 of the specification in the repository.
 
 Page-to-table attribution is handled by `page_attribution.rs`
 (SYSTABLE-driven, by page position). It is unverified: the
