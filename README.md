@@ -31,8 +31,7 @@ OpenQBW is in active development. The current code can:
 - Enumerate user tables via the SA17 `SYSTABLE` catalog.
 - Parse the `SYSCOLUMN`, `SYSINDEX` and `SYSOBJECT` system catalogs.
 - Extract **line items** and **transaction headers** at row granularity.
-  Line items come from many tables (130 on the Rock Castle sample), not only
-  invoices.
+  On the files checked these come from the audit trail; see Known issues.
 - Attribute pages to tables by position. The attribution is unverified; see
   below.
 - Export transactions and line items to SQLite, CSV or IIF. The catalog is
@@ -55,6 +54,15 @@ line-item value layout in section 5.2 and the open questions in section 8.
 
 ## Known issues
 
+- On the files checked, `transactions()` and `line_items()` read the audit trail
+  (`abmc_audit_lineitem`), not the current transaction tables. The audit trail
+  keeps earlier versions of lines, so do not total these records as a ledger.
+  `source_table` does not name the table a record came from. The
+  `abmc_*_header` and `abmc_*_lineitem` tables are not decoded yet. Evidence:
+  [SPECIFICATION.md](SPECIFICATION.md) section 5.3.
+- On the two Enterprise-era files checked, `transactions()` returns 0 and 9
+  headers. One file has no header anchor at all. On the other, page selection
+  by position misses all but 9 of 865 anchors.
 - QBB backups: only `Compression_Format=Deflate_ZLIB;` is read. Another
   `Compression_Format` returns `Error::Backup`. The version field after it is
   not checked, and members other than the company file are not read or

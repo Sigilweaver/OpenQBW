@@ -480,7 +480,16 @@ the tag, are still unassigned. See openqbw#19.
 
 A line-item record is anchored by the 25 bytes `00 00 00 00 10 <16 base62
 chars> 00 00 80 3F`: the parent transaction's QB-ID and a `float32(1.0)`
-quantity. The field right after the anchor is a SQL Anywhere NUMERIC value,
+quantity. Two Enterprise-era files (`flags_06` 0x29) hold a 4-byte field
+between the ID and the quantity, which makes the anchor 29 bytes:
+`00 00 00 00 10 <16 base62> <u16 non-zero> 00 <00 or 80> 00 00 80 3F`. The
+25-byte anchor matches nothing on either file. The 29-byte one matches 1,070
+and 6,779 times, all but one of those with a readable page owner (section 5.3)
+on `abmc_audit_lineitem` pages, and the field after it decodes as a value
+1,039 and 6,536 times. It matches nothing on Rock Castle or B22_Sample. What
+the extra field means is not known. The reader accepts both lengths.
+
+The field right after the anchor is a SQL Anywhere NUMERIC value,
 laid out as described in openqbw#22 (pete-green, section 2.1):
 
 ```
@@ -546,15 +555,54 @@ at offsets 508..511 are not counted: the boundary cuts the prefix itself, and
 one to four zero bytes at the end of a sector are not distinguishable from
 padding. Reading across the boundary is not implemented.
 
+In a file with a live 29-byte anchor (above), the reader also counts anchors
+that only that length carries past a boundary (in-sector offsets 484..487,
+where the extra field is visible and must have its shape), and 29-byte
+anchors with another quantity. A file whose 29-byte lines all have a quantity
+other than 1.0 is not recognised as using that length and gets neither count.
+
 What is not established:
 
 - That the field is the line's amount. No header total, and no
   quantity-times-rate relation, has been found to link it to an amount.
 - What a `k = 0` field means. Reading it as zero lowers the balance rate, so
   it stays undecoded.
-- Which table a line belongs to. `source_table` comes from page position
-  alone, and the content-based cross-check agrees with it on 0.3% of pages;
-  line items turn up in 130 tables.
+- Which table a line belongs to, from the reader's output. `source_table`
+  comes from page position alone and does not match the page owner
+  (section 5.3).
+
+### 5.3 The page owner, and where the anchors are
+
+A row page names its table in its header. Sector 0 is stored rotated within
+its 512 bytes, so the header is found at the stored page number (`u32_LE`),
+and offsets count from there, wrapping at the end of the sector: byte 16
+is `0x04` on a row page and the `u32_LE` at 24 is the owning `table_id`
+(section 5.1). The layout was taken from SmithJesko's qbw2012-re
+(`scripts/page11.py`, Apache-2.0, commit 9ee795b), which reads SQL Anywhere
+11 files, and checked here on SA17 files: byte 16 is `0x04` on 7,898 of the
+7,918 Rock Castle data pages whose page number is found, and the owners are
+`table_id` values (section 5.1).
+
+Grouping anchors by page owner shows that the line-item anchor (5.2) and the
+`0E 00 10 <16 base62>` header anchor sit in one table,
+`abmc_audit_lineitem`, the audit trail. Its `table_id` is given by the
+`SYSINDEX` row named `abmc_audit_lineitem_audit_header_abm_id`, 29 bytes
+before the name, on the files below (3029 on the TLR files, 3035 on the two
+Enterprise-era files).
+
+| file | line anchors | on `abmc_audit_lineitem` | owner not readable | other tables |
+|---|---|---|---|---|
+| Rock Castle | 54,483 | 53,599 | 884 | 0 |
+| B22_Sample | 27,260 | 26,864 | 395 | 1 |
+
+All header anchors with a readable owner are in the same table on both files.
+So on these files `line_items()` returns audit-trail lines, which keep
+earlier versions of a transaction's lines, and every header `transactions()`
+returns on them is read from an audit-trail page: 230 of 230 on Rock Castle
+and 610 of 610 on B22_Sample. The `source_table` of those records is never
+the page's owner. The real `abmc_*_header` and `abmc_*_lineitem` tables are
+in the files, but their rows do not contain these anchors (one exception
+above) and the reader does not decode them.
 
 ## 6. Slotted catalog pages
 
