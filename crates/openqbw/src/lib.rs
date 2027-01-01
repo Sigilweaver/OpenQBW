@@ -1,7 +1,12 @@
 //! QuickBooks `.qbw` file reader.
 //!
-//! Reads transaction headers, invoice and journal line items and the system
-//! catalog out of a QuickBooks company file, an SQL Anywhere 17 page store
+//! A limited reader: it returns the table catalog and audit-trail records. On
+//! the files checked, [`Reader::line_items`] and [`Reader::transactions`] read
+//! the `abmc_audit_*` tables. Those records are audit history, including
+//! earlier versions of transactions, not a ledger; do not total them. The
+//! current transaction tables are not decoded.
+//!
+//! The file is a QuickBooks company file, an SQL Anywhere 17 page store
 //! read with the [`opensqlany`](https://crates.io/crates/opensqlany) crate.
 //! No `opensqlany` type appears in this crate's API.
 //!
@@ -52,6 +57,7 @@ mod opaque;
 mod open;
 mod owner_bridge;
 mod page_attribution;
+mod page_owner;
 mod qbb;
 mod reader;
 mod scan;

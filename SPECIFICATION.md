@@ -552,9 +552,8 @@ What is not established:
   quantity-times-rate relation, has been found to link it to an amount.
 - What a `k = 0` field means. Reading it as zero lowers the balance rate, so
   it stays undecoded.
-- Which table a line belongs to. `source_table` comes from page position
-  alone, and the content-based cross-check agrees with it on 0.3% of pages;
-  line items turn up in 130 tables.
+- Why these records are in the audit trail and how it relates to the current
+  rows (section 5.4).
 
 ### 5.3 Long-value pages
 
@@ -579,6 +578,47 @@ instead of opaque.
 Not established: the rotation of the other sectors from the page alone, and
 therefore the contents of a long value that leaves sector 0. Continuation
 pages of a long stream have no zlib header and stay opaque.
+
+### 5.4 The page owner, and where the records are
+
+A row page names its table in its header. Sector 0 is stored rotated (section
+5.3), so the header is found at the stored page number (`u32_LE`) and offsets
+count from there, wrapping at the end of the sector: byte 16 is `0x04` on a
+row page and the `u32_LE` at 24 is the owner table id. The owner field was
+taken from SmithJesko's qbw2012-re (`scripts/page11.py`, Apache-2.0, commit
+9ee795b), which reads SQL Anywhere 11 files. The check here is on SA17: 112
+QuickBooks practice files and two public Enterprise-era files (`flags_06`
+`0x29`). On Rock Castle 8,025 of 8,172 data pages give an owner this way.
+
+The owner id is the table id of section 5.1, 30 bytes before a `SYSTABLE` row
+tag. Of the distances 16, 29, 30 and 44, 30 names the most owned pages on
+every one of the 114 files.
+
+The audit trail of transaction lines, `abmc_audit_lineitem`, owns nearly every
+page the line-item and header scans read records from, but its `SYSTABLE` row
+is recovered on only 10 of the 101 files that have such pages. Two other
+catalog rows spell out its name with the same id before it:
+
+| row text | id, bytes before the name | files where it gives the owner id |
+|---|---|---|
+| `abmc_audit_lineitem_audit_header_abm_id` (an index) | 29 | 98 of 101 |
+| `abmc_audit_lineitem UNIQUE (` (a constraint definition) | 25 | 30 of 101 |
+
+Together they name it on all 101. The id is 3029 on the practice files and
+3035 on the Enterprise-era files. An id that these rows and `SYSTABLE` give to
+more than one name is not used.
+
+Of the 229,543 records read from the 114 files, 229,508 are on
+`abmc_audit_lineitem` pages, 30 are on pages with no known owner and 5 are on
+`abmc_invoice_lineitem` pages. So `line_items()` and `transactions()` return
+audit history. The table's constraint row starts
+`abmc_audit_lineitem UNIQUE (transaction_id,revis`, which is why it is read as
+keeping more than one revision of a transaction's lines. How the
+audit rows relate to the current `abmc_*_header` and `abmc_*_lineitem` rows is
+not established, and the reader does not decode those.
+
+Not established: a general way to name a table whose `SYSTABLE` row is not
+recovered. Under half of the owned pages on these files can be named.
 
 ## 6. Slotted catalog pages
 

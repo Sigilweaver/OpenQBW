@@ -38,8 +38,10 @@ use crate::decimal::Decimal;
 use crate::decode::{DecodedPage, Directory};
 use crate::error::Error;
 use crate::opaque::count_opaque_pages;
-use crate::page_attribution::PageAttribution;
-use crate::scan::{ReadOptions, RecordFlag, Scan, Warning, WarningKind, for_each_extent_page};
+use crate::page_owner::OwnerTables;
+use crate::scan::{
+    ReadOptions, RecordFlag, Scan, Warning, WarningKind, for_each_extent_page, note_source_tables,
+};
 
 use crate::date::{DateScan, DateSource, sa_day_to_unix_day, scan_date_counter};
 
@@ -216,11 +218,10 @@ pub struct LineItem {
     /// How `txn_date_raw` was found. `NotFound` and `Ambiguous` leave the
     /// date and counter unset.
     pub date_source: DateSource,
-    /// Owning `SYSTABLE` name (e.g. `abmc_invoice_inventory_lineitem`) when
-    /// the line item's page was attributable; `None` otherwise. The
-    /// attribution is by page position only and is unverified: the
-    /// content-based cross-check (`verify --strict-attribution`) agrees
-    /// with it on a small share of pages.
+    /// `SYSTABLE` name of the table that owns the line item's page, from the
+    /// owner id in the page header; `None` when it cannot be read. On the
+    /// files checked it is the audit trail, `abmc_audit_lineitem`, which
+    /// keeps earlier versions of lines and is not a ledger.
     pub source_table: Option<String>,
     /// Reasons this record deserves less trust. Empty when no check flagged it.
     pub flags: Vec<RecordFlag>,
@@ -262,8 +263,8 @@ impl LineItem {
     }
 }
 
-/// Collect every line item in `store`, tagging each with the table its page
-/// is attributed to (when `attribution` is given).
+/// Collect every line item in `store`, tagging each with the table that owns
+/// its page (when `owners` is given).
 ///
 /// In strict mode the first undecodable record or page is returned as an
 /// error. Under [`Leniency::RECORDS`](crate::Leniency::RECORDS) each is
@@ -272,7 +273,7 @@ impl LineItem {
 pub(crate) fn scan_lineitems(
     store: &PageStore,
     model: &ApModel,
-    attribution: Option<&PageAttribution>,
+    owners: Option<&OwnerTables>,
     options: &ReadOptions,
 ) -> Result<Scan<LineItem>, Error> {
     let mut scan = Scan::default();
@@ -305,9 +306,7 @@ pub(crate) fn scan_lineitems(
         &mut scan,
         |_| true,
         |decoded, scan| {
-            let source = attribution
-                .and_then(|a| a.attribute(decoded.pn()))
-                .map(|e| e.name.clone());
+            let source = owners.and_then(|o| o.table_of(decoded)).map(str::to_owned);
             let found = page_lineitems(decoded, source)?;
             outside_live_rows += found.outside_live_rows;
             other_quantity += found.other_quantity;
@@ -357,17 +356,11 @@ pub(crate) fn scan_lineitems(
                 sector_boundary: undecoded[3],
             }));
     }
-    let unattributed = scan
-        .items
-        .iter()
-        .filter(|li| li.source_table.is_none())
-        .count() as u64;
-    if attribution.is_some() && unattributed > 0 {
-        scan.warnings
-            .push(Warning::new(WarningKind::UnattributedRecords {
-                records: unattributed,
-                total: scan.items.len() as u64,
-            }));
+    if owners.is_some() {
+        note_source_tables(
+            &mut scan.warnings,
+            scan.items.iter().map(|li| li.source_table.as_deref()),
+        );
     }
     Ok(scan)
 }
@@ -1104,9 +1097,8 @@ mod tests {
         bytes.extend(plain);
         let store = crate::testutil::sealed_store(bytes);
         let model = crate::testutil::lenient_model(&store);
-        let attribution = PageAttribution::from_catalog(Vec::new());
-        let scan =
-            scan_lineitems(&store, &model, Some(&attribution), &ReadOptions::strict()).unwrap();
+        let owners = OwnerTables::default();
+        let scan = scan_lineitems(&store, &model, Some(&owners), &ReadOptions::strict()).unwrap();
         assert_eq!(scan.items.len(), 1);
         assert!(scan.warnings.iter().any(|w| w.kind
             == WarningKind::UnattributedRecords {
@@ -1139,9 +1131,8 @@ mod tests {
         bytes.extend(plain);
         let store = crate::testutil::sealed_store(bytes);
         let model = crate::testutil::lenient_model(&store);
-        let attribution = PageAttribution::from_catalog(Vec::new());
-        let scan =
-            scan_lineitems(&store, &model, Some(&attribution), &ReadOptions::strict()).unwrap();
+        let owners = OwnerTables::default();
+        let scan = scan_lineitems(&store, &model, Some(&owners), &ReadOptions::strict()).unwrap();
         assert_eq!(scan.items.len(), 4);
         let reasons: Vec<_> = scan.items.iter().map(|li| li.value_undecoded).collect();
         assert_eq!(
@@ -1334,9 +1325,8 @@ mod tests {
         bytes.extend(plain);
         let store = crate::testutil::sealed_store(bytes);
         let model = crate::testutil::lenient_model(&store);
-        let attribution = PageAttribution::from_catalog(Vec::new());
-        let scan =
-            scan_lineitems(&store, &model, Some(&attribution), &ReadOptions::strict()).unwrap();
+        let owners = OwnerTables::default();
+        let scan = scan_lineitems(&store, &model, Some(&owners), &ReadOptions::strict()).unwrap();
         assert_eq!(scan.items.len(), 1);
         assert_eq!(
             scan.items[0].value_undecoded,

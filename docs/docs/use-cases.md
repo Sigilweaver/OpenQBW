@@ -4,11 +4,14 @@ OpenQBW exists to keep QuickBooks Desktop data accessible after
 Intuit's end-of-life announcement. This document walks through the
 four most common scenarios.
 
+Today OpenQBW returns the table catalog and audit-trail records only. The
+records are history, including earlier versions of transactions, not a ledger.
+
 ## 1. Data liberation: leaving the QuickBooks ecosystem
 
 You have a `.qbw` file, an expiring desktop license, and you want
-your data out in a portable format so you can move to another
-accounting product or just archive it.
+your data out in a portable format. OpenQBW cannot yet give you books to move
+to another product; it can show you the catalog and audit history.
 
 ```console
 # Get a SQL database you can query with any tool
@@ -41,8 +44,8 @@ financial data. You still get:
 - Schema and index metadata
 - File-level metadata that can support timeline analysis
 
-For files without a QuickBooks-level password, you get the full
-parsed transaction headers and line items.
+For files without a QuickBooks-level password, you also get audit-trail
+records. They are not complete and not a ledger.
 
 ## 3. Audit and discovery
 
@@ -66,9 +69,9 @@ $ openqbw --lenient verify mybooks.qbw
 ## 4. Long-term archival
 
 QuickBooks files are sometimes the only complete record of a
-business's books for the years before a SaaS migration. OpenQBW
-gives you a deterministic, open-format snapshot you can keep
-alongside the original file:
+business's books for the years before a SaaS migration. Keep the original
+file. OpenQBW can put its catalog and audit-trail records next to it in an open
+format; that is not a copy of the books:
 
 ```console
 $ openqbw --lenient export mybooks.qbw archive/books-2024.sqlite

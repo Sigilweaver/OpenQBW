@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::lineitem::{LineItem, scan_lineitems};
 use crate::open::{learn_model, open_store, store_from_bytes};
 use crate::page_attribution::{AttributionGap, PageAttribution};
+use crate::page_owner::OwnerTables;
 use crate::scan::{ReadOptions, RecordFlag, Scan, Warning, WarningKind};
 use crate::syscolumn::{SchemaRecovery, SysColumn};
 use crate::sysindex::SysIndexEntry;
@@ -30,6 +31,7 @@ pub struct Reader {
     created: u32,
     catalog: Scan<SysTableEntry>,
     attribution: PageAttribution,
+    owners: OwnerTables,
 }
 
 impl Reader {
@@ -71,7 +73,11 @@ impl Reader {
     fn from_store(store: PageStore, options: &ReadOptions) -> Result<Self> {
         let model = learn_model(&store)?;
         let created = creation_stamp(&store)?;
-        let mut catalog = crate::systable::collect_unique(&store, &model, options)?;
+        let mut owners = OwnerTables::default();
+        let mut catalog =
+            crate::systable::collect_unique_visiting(&store, &model, options, |page, rows| {
+                owners.add_page(page, rows);
+            })?;
         let invalid = flag_invalid_roots(&store, &mut catalog.items);
         if invalid > 0 {
             catalog
@@ -93,6 +99,7 @@ impl Reader {
             created,
             catalog,
             attribution,
+            owners,
         })
     }
 
@@ -140,23 +147,32 @@ impl Reader {
         self.attribution.gap()
     }
 
-    /// Every line item, each attributed to its source table by page position
-    /// (unverified) and carrying its decoded numeric value.
+    /// Every line item, each with its decoded numeric value and the table
+    /// that owns its page ([`LineItem::source_table`]).
+    ///
+    /// On the files checked these records are audit history
+    /// (`abmc_audit_lineitem`), which keeps earlier versions of lines. They
+    /// are not a ledger; do not total them.
     pub fn line_items(&self) -> Result<Scan<LineItem>> {
-        let mut scan = scan_lineitems(
-            &self.store,
-            &self.model,
-            Some(&self.attribution),
-            &self.options,
-        )?;
+        let mut scan = scan_lineitems(&self.store, &self.model, Some(&self.owners), &self.options)?;
         self.note_gap(&mut scan);
         Ok(scan)
     }
 
-    /// Every transaction header on pages attributed to a `*_header` table.
+    /// Every transaction header on pages that page position places in a
+    /// `*_header` table. [`TransactionHeader::source_table`] is the table that
+    /// owns the page, which need not be that one.
+    ///
+    /// On the files checked these records are audit history
+    /// (`abmc_audit_lineitem`), not current transactions.
     pub fn transactions(&self) -> Result<Scan<TransactionHeader>> {
-        let mut scan =
-            scan_transaction_headers(&self.store, &self.model, &self.attribution, &self.options)?;
+        let mut scan = scan_transaction_headers(
+            &self.store,
+            &self.model,
+            &self.attribution,
+            &self.owners,
+            &self.options,
+        )?;
         self.note_gap(&mut scan);
         Ok(scan)
     }

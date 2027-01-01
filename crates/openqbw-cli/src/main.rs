@@ -1,5 +1,8 @@
 //! `openqbw` command-line tool.
 //!
+//! On the files checked the line items and transaction headers are audit
+//! history (`abmc_audit_*` tables), not a ledger.
+//!
 //! Subcommands:
 //!
 //! ```text
@@ -39,8 +42,12 @@ const SQLITE_FORMAT_VERSION: i64 = 1;
 /// [`SQLITE_FORMAT_VERSION`].
 const CSV_FORMAT_VERSION: u32 = 1;
 
+/// What the records are, said in help and output.
+const AUDIT_HISTORY_NOTE: &str =
+    "Records from abmc_audit_* tables are audit history, not a ledger.";
+
 /// What `source_table` is, recorded in every export that has a place for it.
-const SOURCE_TABLE_ATTRIBUTION: &str = "position-based, unverified";
+const SOURCE_TABLE_ATTRIBUTION: &str = "page-header owner";
 
 /// Exit status of `verify` when a check reports DIFF.
 const EXIT_VERIFY_MISMATCH: u8 = 3;
@@ -49,7 +56,13 @@ const EXIT_VERIFY_MISMATCH: u8 = 3;
 #[command(
     name = "openqbw",
     version,
-    about = "QuickBooks .qbw inspector and exporter"
+    about = "QuickBooks .qbw inspector and exporter",
+    long_about = "QuickBooks .qbw inspector and exporter.\n\n\
+        A limited reader: it returns the table catalog and audit-trail records. The \
+        transaction and line-item records of the files checked come from the \
+        abmc_audit_* tables. They are audit history, including earlier versions of \
+        transactions, not a ledger; do not total them. The current transaction tables \
+        are not decoded."
 )]
 struct Cli {
     /// Skip records and pages that cannot be decoded (value length byte
@@ -67,11 +80,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Export transactions and line items to SQLite, attributing each
-    /// line item to its source table via SYSTABLE. The attribution is by
-    /// page position only and is unverified (`meta.source_table_attribution`).
-    /// Each line item carries its numeric value field as an exact decimal;
-    /// that the value is the line's amount is not established.
+    /// Export transaction headers and line items to SQLite. On the files
+    /// checked these are audit history (abmc_audit_* tables), not a ledger.
+    /// source_table is the table that owns the record's page, read from the
+    /// page header. Each line item carries its numeric value field as an
+    /// exact decimal; that the value is the line's amount is not established.
     Export {
         /// Input QBW file.
         input: PathBuf,
@@ -89,8 +102,8 @@ enum Cmd {
     },
     /// Export, then report per-table coverage, decoded and undecoded values,
     /// and how many parent groups of three or more lines sum to exactly zero.
-    /// The value is not established as the line amount and source_table is an
-    /// unverified, position-based attribution. Exits 3 when the exported
+    /// On the files checked the records are audit history, not a ledger, and
+    /// the value is not established as the line amount. Exits 3 when the exported
     /// SQLite file's line-item, undecoded-value or rejection counts differ
     /// from the scan; the other sections are reports and never change the
     /// exit status.
@@ -116,11 +129,11 @@ enum Cmd {
         /// Table name to inspect.
         table: String,
     },
-    /// Data-liberation export: emit line items and transaction
-    /// headers in a portable format suitable for handing to a
-    /// different accounting product or for archival. `source_table` is
-    /// position-based and unverified; `value` is the line's numeric value
-    /// field, not established as its amount.
+    /// Export the catalog, line items and transaction headers for archival
+    /// or study. On the files checked the records are audit history
+    /// (abmc_audit_* tables), including earlier versions of transactions:
+    /// not a ledger, and not to be imported as one. `value` is the line's
+    /// numeric value field, not established as its amount.
     Migrate {
         /// Input QBW file.
         input: PathBuf,
@@ -525,6 +538,15 @@ fn run_schema(input: PathBuf, table: String, lenient: bool) -> Result<()> {
             st.pages_unconfirmed_directory
         );
     }
+    let skipped = st.tags_on_skipped_pages + st.tags_outside_rows + st.tags_cut_by_row_end;
+    if skipped > 0 {
+        eprintln!(
+            "warning: SYSCOLUMN scan: {skipped} more row tags were not read ({} on pages \
+             without a confirmed slot directory, {} outside every live row, {} too close to \
+             the end of their row)",
+            st.tags_on_skipped_pages, st.tags_outside_rows, st.tags_cut_by_row_end
+        );
+    }
     if found.implausible_column_ids() > 0 {
         eprintln!(
             "warning: {} row(s) below carry an implausible column_id and are likely \
@@ -786,7 +808,8 @@ fn run_verify(
         );
     }
     println!();
-    println!("Per source_table line-item counts (source_table is position-based and unverified):");
+    println!("{AUDIT_HISTORY_NOTE}");
+    println!("Per source_table line-item counts (source_table is the page-header owner):");
     println!(
         "  {:44}  {:>8}  {:>8}  sum of decoded values",
         "source_table", "lines", "decoded"
@@ -826,10 +849,7 @@ fn run_verify(
         println!("  {:44}  {:>8}  {:>8}  {:>10}", t, n, lines, undecoded);
     }
 
-    // Per-source-table parent counts (gives a sense of attribution
-    // distribution; expect most parents under the dominant lineitem
-    // tables on Rock Castle: abmc_invoice_inventory_lineitem,
-    // abmc_general_journal_inventory_lineitem, abmc_credit_memo_inventory_lineitem).
+    // Per-source-table parent counts: which tables the parents come from.
     println!();
     println!("Top 10 source_tables by distinct parent QB-IDs:");
     let mut stmt = conn.prepare(
@@ -863,8 +883,8 @@ fn run_verify(
         stats.balance.balanced,
         100.0 * stats.balance.balanced as f64 / stats.balance.groups.max(1) as f64,
     );
-    println!("  groups are by page-position parent QB-ID; the value is not established as the");
-    println!("  line amount, so a zero sum is evidence about the encoding, not an invoice check.");
+    println!("  groups are by parent QB-ID; audit history can repeat a line, and the value is not");
+    println!("  established as the line amount, so a zero sum is not an invoice check.");
 
     println!();
     println!("=== SYSINDEX cross-validation ===");
@@ -1045,9 +1065,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
             date_source         TEXT NOT NULL,
             -- Comma-separated record flags; empty when none.
             flags               TEXT NOT NULL,
-            -- Position-based, unverified attribution (see
-            -- meta.source_table_attribution). NULL when the line's page is
-            -- not attributed to a table.
+            -- The table that owns the line's page, from the page header (see
+            -- meta.source_table_attribution). NULL when it cannot be read.
             source_table        TEXT,
             page_number         INTEGER NOT NULL,
             page_offset         INTEGER NOT NULL,
@@ -1406,7 +1425,7 @@ impl ExportStats {
         format!(
             "openqbw: pages={} transactions={} headers={} lineitems={} value_sum={} \
              (sum of decoded line values, not invoice totals; {} line items have undecoded \
-             values and are not in it, {} records skipped)",
+             values and are not in it, {} records skipped). {AUDIT_HISTORY_NOTE}",
             self.pages,
             self.transactions,
             self.headers,
@@ -1532,7 +1551,8 @@ fn warning_values(kind: &WarningKind) -> Vec<(String, u64)> {
         WarningKind::UnconfirmedDirectoryPages { pages, .. } => vec![(code.into(), *pages)],
         WarningKind::RecordsOutsideLiveRows { records, .. } => vec![(code.into(), *records)],
         WarningKind::HeaderRowsWithoutId { rows, .. } => vec![(code.into(), *rows)],
-        WarningKind::UnattributedRecords { records, total, .. } => {
+        WarningKind::UnattributedRecords { records, total, .. }
+        | WarningKind::AuditHistoryRecords { records, total, .. } => {
             vec![(code.into(), *records), (format!("{code}_total"), *total)]
         }
         WarningKind::UndecodedValues {
@@ -1585,6 +1605,7 @@ fn collect_records(reader: &Reader) -> Result<Records> {
             "undecoded_values",
             "sector_boundary_anchors",
             "unattributed_records",
+            "audit_history_records",
             "attribution_gap",
         ],
         &lines.warnings,
@@ -1594,6 +1615,8 @@ fn collect_records(reader: &Reader) -> Result<Records> {
         &[
             "unconfirmed_directory_pages",
             "header_rows_without_id",
+            "unattributed_records",
+            "audit_history_records",
             "attribution_gap",
         ],
         &heads.warnings,
@@ -1853,7 +1876,8 @@ fn run_migrate_iif(
     if !placeholder_accounts {
         anyhow::bail!(
             "IIF export is not available: account names and transaction types are not decoded \
-             from the file, so the output would post entries to invented accounts. Pass \
+             from the file, so the output would post entries to invented accounts, and on \
+             the files checked the records are audit history, not a ledger. Pass \
              --placeholder-accounts to write it anyway (every TRNS uses the account \
              'Accounts Receivable', every SPL uses the internal source-table name as its \
              account, parents without a header become GENERAL JOURNAL, and lines with an \
@@ -1876,7 +1900,8 @@ fn run_migrate_iif(
     staged.commit()?;
     println!(
         "openqbw migrate iif: out={:?} transactions={} lineitems={} skipped_transactions={} \
-         omitted_lineitems={} (undecoded values) skipped_records={} duplicate_headers={}",
+         omitted_lineitems={} (undecoded values) skipped_records={} duplicate_headers={}\n\
+         {AUDIT_HISTORY_NOTE} Do not import this file into books.",
         out,
         stats.written_txns,
         stats.written_lines,

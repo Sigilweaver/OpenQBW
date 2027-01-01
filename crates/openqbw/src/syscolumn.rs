@@ -42,6 +42,7 @@ use crate::scan::{ReadOptions, RecordFlag, Scan, Warning, WarningKind, for_each_
 /// `SYSCOLUMN` row body.
 pub const SYSCOLUMN_TAG: [u8; 8] = [0x01, 0x52, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
 
+const PAGE_DATA_END: usize = 0xFF0;
 const NAME_LEN_MIN: usize = 1;
 const NAME_LEN_MAX: usize = 40;
 /// Largest byte gap tried between the column name and the [`SYSCOLUMN_TAG`].
@@ -54,7 +55,7 @@ const MAX_PEEL: usize = 33;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SyscolumnStats {
-    /// Row tags found.
+    /// Row tags found in live rows with room for a whole column row.
     pub tags_seen: usize,
     /// Tags that became a [`SysColumn`].
     pub rows_parsed: usize,
@@ -69,6 +70,15 @@ pub struct SyscolumnStats {
     /// `E` pages skipped because the page prelude did not confirm the slot
     /// directory found on them, so row boundaries are unknown.
     pub pages_unconfirmed_directory: usize,
+    /// Row tags on the pages counted in the two fields above. Their rows are
+    /// not read.
+    pub tags_on_skipped_pages: usize,
+    /// Row tags on a page with a slot directory that lie outside every live
+    /// row, or run past the end of one. Their rows are not read.
+    pub tags_outside_rows: usize,
+    /// Row tags too close to the end of their live row for the fields that
+    /// follow a tag. Their rows are not read.
+    pub tags_cut_by_row_end: usize,
 }
 
 /// One parsed `SYSCOLUMN` row.
@@ -148,6 +158,8 @@ fn find_name_before(body: &[u8], tag_pos: usize) -> NameMatch {
 /// Parse all `SYSCOLUMN` rows out of a single slotted-page row body.
 fn parse_rows_in_body(body: &[u8], pn: u64, out: &mut Vec<SysColumn>, stats: &mut SyscolumnStats) {
     let n = body.len();
+    // A tag this close to the end of the row has no room for its fields.
+    stats.tags_cut_by_row_end += count_tags(&body[n.saturating_sub(SYSCOLUMN_TAG.len() + 16)..]);
     if n < SYSCOLUMN_TAG.len() + 17 {
         return;
     }
@@ -207,27 +219,41 @@ fn parse_rows_in_body(body: &[u8], pn: u64, out: &mut Vec<SysColumn>, stats: &mu
     }
 }
 
+/// [`SYSCOLUMN_TAG`]s wholly inside `bytes`.
+fn count_tags(bytes: &[u8]) -> usize {
+    bytes
+        .windows(SYSCOLUMN_TAG.len())
+        .filter(|w| *w == SYSCOLUMN_TAG)
+        .count()
+}
+
 /// Scan every slotted-page row body on a single decoded page for
 /// `SYSCOLUMN` rows.
 pub fn scan_page(plain: &[u8], pn: u64, out: &mut Vec<SysColumn>, stats: &mut SyscolumnStats) {
     // A page whose directory the parser cannot confirm is counted; its rows
     // are not read.
+    let tags = count_tags(&plain[..plain.len().min(PAGE_DATA_END)]);
     let sp = match Page::from_bytes(pn, plain)
         .and_then(|page| SlottedPage::parse(page, &SaReadOptions::strict()))
     {
         Ok(sp) if sp.directory().is_some() => sp,
         Ok(_) => {
             stats.pages_without_directory += 1;
+            stats.tags_on_skipped_pages += tags;
             return;
         }
         Err(_) => {
             stats.pages_unconfirmed_directory += 1;
+            stats.tags_on_skipped_pages += tags;
             return;
         }
     };
+    let mut in_rows = 0;
     for row in sp.rows() {
+        in_rows += count_tags(row.bytes());
         parse_rows_in_body(row.bytes(), pn, out, stats);
     }
+    stats.tags_outside_rows += tags.saturating_sub(in_rows);
 }
 
 /// Recover every `SYSCOLUMN` row from `store` together with counts of the
@@ -722,5 +748,31 @@ mod tests {
         parse_rows_in_body(&body, 1, &mut out, &mut stats);
         assert!(out.is_empty());
         assert_eq!((stats.tags_seen, stats.rows_no_name), (1, 1));
+    }
+
+    #[test]
+    fn tags_that_are_not_read_are_counted_by_cause() {
+        // A confirmed directory with four live rows at 0xC00..0xF00.
+        let mut page = vec![0u8; 4096];
+        page[0xFC..0xFE].copy_from_slice(&4u16.to_le_bytes());
+        for (k, off) in [0xF00u16, 0xE00, 0xD00, 0xC00].iter().enumerate() {
+            page[0x100 + 2 * k..0x102 + 2 * k].copy_from_slice(&off.to_le_bytes());
+        }
+        page[PAGE_DATA_END] = 4;
+        // One in free space, one at the very end of a row.
+        page[0x800..0x808].copy_from_slice(&SYSCOLUMN_TAG);
+        page[0xCF8..0xD00].copy_from_slice(&SYSCOLUMN_TAG);
+        let mut stats = SyscolumnStats::default();
+        scan_page(&page, 1, &mut Vec::new(), &mut stats);
+        assert_eq!(stats.tags_outside_rows, 1);
+        assert_eq!(stats.tags_cut_by_row_end, 1);
+        assert_eq!((stats.tags_seen, stats.tags_on_skipped_pages), (0, 0));
+
+        // The same bytes with no directory.
+        page[0xFC..0x108].fill(0);
+        page[PAGE_DATA_END] = 0;
+        let mut stats = SyscolumnStats::default();
+        scan_page(&page, 1, &mut Vec::new(), &mut stats);
+        assert_eq!(stats.tags_on_skipped_pages, 2);
     }
 }

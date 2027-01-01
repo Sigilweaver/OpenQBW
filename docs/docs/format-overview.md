@@ -53,16 +53,19 @@ as a row in an `abmc_*` table. OpenQBW's `lineitem.rs` and
 `transaction_header.rs` modules know the row layouts for the
 key tables.
 
-Page-to-table attribution is handled by `page_attribution.rs`
-(SYSTABLE-driven, by page position). It is unverified: the
-content-signature cross-check in `attribution_content.rs` agrees with
-it on 0.3% of pages on the Rock Castle sample.
+A record's table is read from its page header (`page_owner.rs`). On the files
+checked, the line-item and header scans match rows of the audit trail
+(`abmc_audit_lineitem`), not the current transaction tables; see section 5.4 of
+the specification in the repository. `page_attribution.rs` guesses a page's
+table from its position and is now used only to choose which pages the header
+scan reads.
 
 ## Where to read the code
 
 - `crates/openqbw/src/lib.rs` -- top-level re-exports
 - `crates/openqbw/src/lineitem.rs` -- line-item record
 - `crates/openqbw/src/transaction_header.rs` -- transaction header
-- `crates/openqbw/src/page_attribution.rs` -- page-to-table map
+- `crates/openqbw/src/page_owner.rs` -- owner table of a page
+- `crates/openqbw/src/page_attribution.rs` -- page-to-table guess by position
 - `crates/openqbw/src/sysindex.rs` -- index catalog
 - `crates/openqbw-cli/src/main.rs` -- the CLI front-end

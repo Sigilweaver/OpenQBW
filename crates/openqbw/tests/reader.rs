@@ -4,7 +4,9 @@ mod common;
 
 use std::path::PathBuf;
 
-use openqbw::{BackupFailure, Error, ErrorKind, ReadOptions, Reader, RecordFlag};
+use openqbw::{
+    BackupFailure, Error, ErrorKind, ReadOptions, Reader, RecordFlag, Warning, WarningKind,
+};
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data")
@@ -18,6 +20,7 @@ fn committed_fixtures_match_the_generator() {
         ("synthetic.qbw", common::synthetic_qbw(false)),
         ("synthetic-bad-record.qbw", common::synthetic_qbw(true)),
         ("synthetic-counts.qbw", common::synthetic_qbw_counts()),
+        ("synthetic-audit.qbw", common::synthetic_qbw_audit()),
     ];
     for (name, bytes) in fixtures {
         let path = fixture_dir().join(name);
@@ -64,6 +67,52 @@ fn reads_catalog_headers_and_line_items() {
     assert_eq!(
         lines.items[0].item_qb_id.as_deref(),
         Some("ITEM000000000001")
+    );
+}
+
+#[test]
+fn source_table_is_the_owner_in_the_page_header() {
+    let r = Reader::from_bytes(common::synthetic_qbw(false), &ReadOptions::default()).unwrap();
+    let headers = r.transactions().unwrap();
+    assert_eq!(headers.items[0].source_table, "abmc_invoice_header");
+    assert!(headers.warnings.is_empty(), "{:?}", headers.warnings);
+
+    // Page position says what it did above; the page headers do not.
+    let r = Reader::from_bytes(common::synthetic_qbw_audit(), &ReadOptions::default()).unwrap();
+    let headers = r.transactions().unwrap();
+    assert_eq!(headers.items.len(), 1);
+    assert_eq!(headers.items[0].source_table, "unknown");
+    assert_eq!(headers.items[0].txn_type(), "unknown");
+    assert!(
+        matches!(
+            headers.warnings.as_slice(),
+            [Warning {
+                kind: WarningKind::UnattributedRecords {
+                    records: 1,
+                    total: 1,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{:?}",
+        headers.warnings
+    );
+
+    let lines = r.line_items().unwrap();
+    let tables: Vec<Option<&str>> = lines
+        .items
+        .iter()
+        .map(|l| l.source_table.as_deref())
+        .collect();
+    let audit = Some("abmc_audit_lineitem");
+    assert_eq!(tables, [audit, audit, None, None]);
+    let kinds: Vec<&str> = lines.warnings.iter().map(|w| w.kind.as_str()).collect();
+    assert_eq!(kinds, ["audit_history_records", "unattributed_records"]);
+    assert!(
+        lines.warnings[0].to_string().contains("not a ledger"),
+        "{}",
+        lines.warnings[0]
     );
 }
 

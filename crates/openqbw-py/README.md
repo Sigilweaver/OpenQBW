@@ -1,8 +1,12 @@
 # openqbw (Python)
 
 Python bindings for [OpenQBW](https://github.com/Sigilweaver/OpenQBW), a
-read-only parser for QuickBooks `.qbw` files. Targets data-liberation
-and forensic workflows.
+read-only parser for QuickBooks `.qbw` files.
+
+A limited reader: it returns the table catalog and audit-trail records. On the
+files checked the line items and transaction headers are audit history
+(`abmc_audit_*` tables), including earlier versions of transactions, not a
+ledger.
 
 > Prototype quality. See the parent repository's `README.md` and
 > `SPECIFICATION.md` for what is and is not yet supported.
@@ -43,8 +47,8 @@ for t in r.tables()[:5]:
 lines = r.line_items()
 for li in lines[:3]:
     # value is a decimal.Decimal, or None when the field was not decoded; it
-    # is never 0 for "unknown". It is not established as the line amount, and
-    # source_table is a position-based, unverified attribution.
+    # is never 0 for "unknown". It is not established as the line amount.
+    # source_table is the table that owns the record's page.
     print(li.qb_id_parent, li.value, li.value_undecoded, li.source_table, li.flags)
 for w in lines.warnings:
     print("warning:", w.kind, w.message)
@@ -79,8 +83,8 @@ another source. The raw value is `txn_date_raw`. `LineItem.value_undecoded` is
 
 - `tables()` - `Table` rows of the SYSTABLE catalog
 - `indexes()` - `Index` rows of the SYSINDEX catalog
-- `line_items()` - `LineItem` records, attributed to source tables by page position (unverified)
-- `transactions()` - `Transaction` headers
+- `line_items()` - `LineItem` records (audit history, not a ledger)
+- `transactions()` - `Transaction` headers (audit history)
 
 A `ScanReport` is a sequence of its `items` and also has `rejected` (a list
 of `Rejected`: `kind`, `page_number`, `page_offset`, `message`) and

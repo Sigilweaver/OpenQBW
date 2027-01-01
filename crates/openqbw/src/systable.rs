@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 
 use opensqlany::{ApModel, PageStore};
 
+use crate::decode::DecodedPage;
 use crate::error::Result;
 use crate::scan::{ReadOptions, RecordFlag, Scan, for_each_extent_page};
 
@@ -197,6 +198,17 @@ pub(crate) fn scan_systable(
     model: &ApModel,
     options: &ReadOptions,
 ) -> Result<Scan<SysTableEntry>> {
+    scan_systable_visiting(store, model, options, |_, _| {})
+}
+
+/// [`scan_systable`], also handing `visit` each decoded page and the rows
+/// found on it.
+fn scan_systable_visiting(
+    store: &PageStore,
+    model: &ApModel,
+    options: &ReadOptions,
+    mut visit: impl FnMut(&DecodedPage, &[SysTableEntry]),
+) -> Result<Scan<SysTableEntry>> {
     let mut scan = Scan::default();
     for_each_extent_page(
         store,
@@ -212,6 +224,7 @@ pub(crate) fn scan_systable(
                     .min(PAGE_DATA_END);
                 e.flags.extend(decoded.flags_for(e.row_offset..end));
             }
+            visit(decoded, &scan.items[before..]);
             Ok(())
         },
     )?;
@@ -225,14 +238,27 @@ pub(crate) fn collect_unique(
     model: &ApModel,
     options: &ReadOptions,
 ) -> Result<Scan<SysTableEntry>> {
-    Ok(scan_systable(store, model, options)?.map_items(|items| {
-        let mut uniq: BTreeMap<(u32, String), SysTableEntry> = BTreeMap::new();
-        for entry in items {
-            uniq.entry((entry.table_id, entry.name.clone()))
-                .or_insert(entry);
-        }
-        uniq.into_values().collect()
-    }))
+    collect_unique_visiting(store, model, options, |_, _| {})
+}
+
+/// [`collect_unique`], also handing `visit` each decoded page and the rows
+/// found on it, repeated sightings included.
+pub(crate) fn collect_unique_visiting(
+    store: &PageStore,
+    model: &ApModel,
+    options: &ReadOptions,
+    visit: impl FnMut(&DecodedPage, &[SysTableEntry]),
+) -> Result<Scan<SysTableEntry>> {
+    Ok(
+        scan_systable_visiting(store, model, options, visit)?.map_items(|items| {
+            let mut uniq: BTreeMap<(u32, String), SysTableEntry> = BTreeMap::new();
+            for entry in items {
+                uniq.entry((entry.table_id, entry.name.clone()))
+                    .or_insert(entry);
+            }
+            uniq.into_values().collect()
+        }),
+    )
 }
 
 #[cfg(test)]

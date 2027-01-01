@@ -11,7 +11,7 @@ openqbw = "0.2"
 ```
 
 ```rust,no_run
-use openqbw::{Decimal, ReadOptions, Reader};
+use openqbw::{ReadOptions, Reader};
 
 fn main() -> Result<(), openqbw::Error> {
     // Strict is the default (`ReadOptions::default()`) and stops at the first
@@ -31,10 +31,10 @@ fn main() -> Result<(), openqbw::Error> {
         eprintln!("skipped: {e}");
     }
 
+    // These are audit-history lines, not a ledger: do not total them.
     // `value` is an exact `Decimal`; `None` means it was not decoded, not zero.
-    let decoded = Decimal::checked_sum(lines.items.iter().filter_map(|li| li.value));
     let undecoded = lines.items.iter().filter(|li| li.value.is_none()).count();
-    println!("sum of decoded values: {decoded:?}; {undecoded} lines not decoded");
+    println!("{} lines, {undecoded} not decoded", lines.items.len());
 
     Ok(())
 }
@@ -50,5 +50,5 @@ read with confidence is an error. `ReadOptions::lenient()` skips such records
 and lists them in `rejected`.
 
 `value` is the line's numeric value field. That it is the line's amount is
-not established, and `source_table` is a position-based, unverified
-attribution. See [docs.rs/openqbw](https://docs.rs/openqbw) for the full API.
+not established. `source_table` is the table that owns the record's page. On the
+files checked it is the audit trail: these records are history, not a ledger. See [docs.rs/openqbw](https://docs.rs/openqbw) for the full API.

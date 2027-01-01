@@ -35,8 +35,8 @@ for rej in lines.rejected:
 ```
 
 `value` is the line's numeric value field. That it is the line's amount is
-not established, and `source_table` is a position-based, unverified
-attribution.
+not established. `source_table` is the table that owns the record's page. On the
+files checked it is the audit trail: these records are history, not a ledger.
 
 ## Skip records that cannot be decoded
 

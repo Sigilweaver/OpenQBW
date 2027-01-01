@@ -8,8 +8,8 @@ $ openqbw --help
 |-----------------------|----------------------------------------------------------------|
 | `catalog`             | Print the SYSTABLE catalog (table_id, name, root page).        |
 | `schema`              | Print the columns of a table (via SYSCOLUMN bridged to SYSTABLE).|
-| `export`              | Export transactions and line items to SQLite.                  |
-| `migrate`             | Export to CSV, SQLite, or IIF for data liberation.             |
+| `export`              | Export audit-trail transactions and line items to SQLite.      |
+| `migrate`             | Export audit-trail records to CSV, SQLite, or IIF.             |
 | `verify`              | Export, then report coverage and undecoded values.             |
 | `debug`               | Reverse-engineering diagnostics (`fkgraph`, `nulls`, `validate-attribution`, `indexes`, `forensics`). |
 
@@ -92,6 +92,9 @@ rather than a bare "not found".
 $ openqbw export mybooks.qbw books.sqlite
 ```
 
+On the files checked the records are audit history (`abmc_audit_*` tables),
+not a ledger.
+
 Writes a SQLite database containing the transactions and line items, plus
 `scan_rejections` and `meta` tables. The input and output are positional.
 The export is written to a temporary file and replaces `<output>` only when it
@@ -124,7 +127,8 @@ $ openqbw migrate mybooks.qbw --out out_csv     --format csv
 $ openqbw migrate mybooks.qbw --out books.iif   --format iif --placeholder-accounts
 ```
 
-Data-liberation export with three target formats:
+Export with three target formats. The records are audit history, not a ledger,
+so do not import them as books:
 
 - `csv` (default): writes `catalog.csv`, `transactions.csv`,
   `lineitems.csv`, `rejected.csv` and `manifest.json` into the directory
@@ -167,7 +171,7 @@ stored rejections with the scan (the "Export read-back" section: `line_items`,
 else it prints is a report:
 
 - Per-table line-item counts and the sum of decoded values
-  (`source_table` is position-based and unverified)
+  (`source_table` is the page-header owner)
 - Undecoded values by reason
 - How many parent groups of three or more decoded lines sum to
   exactly zero (informational)

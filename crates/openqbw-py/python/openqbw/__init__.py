@@ -1,5 +1,10 @@
 """Read QuickBooks company files (.qbw).
 
+A limited reader: it returns the table catalog and audit-trail records. On the
+files checked, line items and transaction headers come from the abmc_audit_*
+tables. They are audit history, including earlier versions of transactions, not
+a ledger; do not total them.
+
 >>> import openqbw
 >>> reader = openqbw.open("mybooks.qbw")           # doctest: +SKIP
 >>> lines = reader.line_items()                      # doctest: +SKIP

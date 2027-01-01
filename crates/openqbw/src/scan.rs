@@ -241,11 +241,20 @@ pub enum WarningKind {
         /// Rows affected.
         rows: u64,
     },
-    /// Records whose page is not attributed to any table. Their
-    /// `source_table` is `None`.
+    /// Records whose page's owner table cannot be read. A line item's
+    /// `source_table` is `None`, a transaction header's is `"unknown"`.
     #[non_exhaustive]
     UnattributedRecords {
         /// Records without a source table.
+        records: u64,
+        /// All records in the scan.
+        total: u64,
+    },
+    /// Records read from audit-trail tables (`abmc_audit_*`). They are audit
+    /// history, including earlier versions of transactions, not a ledger.
+    #[non_exhaustive]
+    AuditHistoryRecords {
+        /// Records from an audit-trail table.
         records: u64,
         /// All records in the scan.
         total: u64,
@@ -290,8 +299,8 @@ pub enum WarningKind {
         /// Rows affected.
         tables: u64,
     },
-    /// Page-to-table attribution is unavailable, so records have no
-    /// source table and header scans find nothing.
+    /// Page-to-table attribution by position is unavailable, so header scans
+    /// find nothing.
     AttributionGap(AttributionGap),
     /// Any other condition, named by a stable short code.
     Other(&'static str),
@@ -309,6 +318,7 @@ impl WarningKind {
             Self::RecordsOutsideLiveRows { .. } => "records_outside_live_rows",
             Self::HeaderRowsWithoutId { .. } => "header_rows_without_id",
             Self::UnattributedRecords { .. } => "unattributed_records",
+            Self::AuditHistoryRecords { .. } => "audit_history_records",
             Self::UndecodedValues { .. } => "undecoded_values",
             Self::SectorBoundaryAnchors { .. } => "sector_boundary_anchors",
             Self::LineItemsNotRead { .. } => "line_items_not_read",
@@ -371,8 +381,13 @@ impl fmt::Display for Warning {
             ),
             WarningKind::UnattributedRecords { records, total } => write!(
                 f,
-                "{records} of {total} records are on pages not attributed to any table; they \
-                 have no source table"
+                "{records} of {total} records are on pages whose owner table cannot be read; \
+                 their source table is not known"
+            ),
+            WarningKind::AuditHistoryRecords { records, total } => write!(
+                f,
+                "{records} of {total} records are audit history (abmc_audit_* tables), not a \
+                 ledger: they include earlier versions of transactions, so do not total them"
             ),
             WarningKind::UndecodedValues {
                 zero_length,
@@ -404,12 +419,13 @@ impl fmt::Display for Warning {
             ),
             WarningKind::AttributionGap(AttributionGap::NoCatalogRows) => write!(
                 f,
-                "no SYSTABLE rows found; page-to-table attribution is unavailable"
+                "no SYSTABLE rows found; page-to-table attribution is unavailable, so header \
+                 scans find nothing"
             ),
             WarningKind::AttributionGap(AttributionGap::AllRootsZeroed) => write!(
                 f,
                 "every SYSTABLE data_root_page is zero, so page-to-table attribution is \
-                 unavailable (seen on some QuickBooks Enterprise 24.0 files, openqbw#16)"
+                 unavailable and header scans find nothing (seen on some QuickBooks Enterprise 24.0 files, openqbw#16)"
             ),
             WarningKind::Other(code) => f.write_str(code),
         }
@@ -459,6 +475,38 @@ impl<T> Scan<T> {
             rejected: self.rejected,
             warnings: self.warnings,
         }
+    }
+}
+
+/// Start of the name of every audit-trail table.
+const AUDIT_TABLE_PREFIX: &str = "abmc_audit_";
+
+/// Add the warnings about where a scan's records come from, given each
+/// record's owner table (`None` when unknown).
+pub(crate) fn note_source_tables<'a>(
+    warnings: &mut Vec<Warning>,
+    tables: impl Iterator<Item = Option<&'a str>>,
+) {
+    let (mut total, mut unknown, mut audit) = (0u64, 0u64, 0u64);
+    for table in tables {
+        total += 1;
+        match table {
+            None => unknown += 1,
+            Some(t) if t.starts_with(AUDIT_TABLE_PREFIX) => audit += 1,
+            Some(_) => {}
+        }
+    }
+    if audit > 0 {
+        warnings.push(Warning::new(WarningKind::AuditHistoryRecords {
+            records: audit,
+            total,
+        }));
+    }
+    if unknown > 0 {
+        warnings.push(Warning::new(WarningKind::UnattributedRecords {
+            records: unknown,
+            total,
+        }));
     }
 }
 

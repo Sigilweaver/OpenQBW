@@ -27,16 +27,21 @@ or IIF.
 
 ## What you can do today
 
+OpenQBW is a limited reader for now. It returns the table catalog and
+audit-trail records. It does not return your ledger: do not total or import
+these records as books.
+
 - Open a `.QBW` file with no QuickBooks installed.
 - Enumerate user tables via the `SYSTABLE` catalog.
 - Parse `SYSCOLUMN`, `SYSINDEX`, `SYSOBJECT`.
-- Extract line items and transaction headers, with a position-based
-  attribution of each line item to a source table.
+- Extract line items and transaction headers. On the files checked these are
+  audit history (`abmc_audit_*` tables), including earlier versions of
+  transactions. The current transaction tables are not decoded.
 - Export to CSV, SQLite, or Intuit's own IIF interchange format.
 
 Line items carry their numeric value field as an exact decimal. That
-the value is the line's amount is not established, and `source_table`
-is a position-based, unverified attribution.
+the value is the line's amount is not established. `source_table` is the table
+that owns the record's page.
 
 ## How it stacks
 
@@ -44,7 +49,7 @@ is a position-based, unverified attribution.
 .QBW file
    |
    v
- OpenQBW                 (QuickBooks schema, invoice extraction, migrate)
+ OpenQBW                 (QuickBooks catalog, audit-trail records, export)
    |
    v
  OpenSQLAnywhere         (SA17 page store + AP deobfuscation primitive)

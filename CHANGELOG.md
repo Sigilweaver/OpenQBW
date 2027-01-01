@@ -6,8 +6,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `source_table` on line items and transaction headers is now the table that
+  owns the record's page, read from the page header. It was a guess from page
+  position that named the wrong table. The name comes from the `SYSTABLE` row
+  that carries the owner id, or for the audit trail also from its index and
+  constraint rows. On the files checked nearly every record is on the
+  audit trail, `abmc_audit_lineitem`, so anything that filtered or grouped on
+  `source_table` will see different results. A record whose owner cannot be
+  read has no table: `None` on a line item, and the placeholder `"unknown"` on
+  a transaction header. The records themselves are unchanged.
+- Values derived from `source_table` change with it: `txn_type` (for example
+  `audit_lineitem` or `unknown` where it read `invoice`), the SQLite
+  `transactions.type` and `line_number` columns, the duplicate-header type
+  count, and the IIF `TRNSTYPE` and `SPL` account names.
+- Documentation, warnings and command-line output now say that these records
+  are audit history, not a ledger.
+- `unattributed_records` counts records whose page owner cannot be read, for
+  headers as well as line items. Exports record `page-header owner` as
+  `source_table_attribution`.
+
 ### Added
 
+- `WarningKind::AuditHistoryRecords` (`audit_history_records`) counts records
+  read from `abmc_audit_*` tables.
+- `SyscolumnStats` counts the `SYSCOLUMN` row tags that are not read, by cause:
+  `tags_on_skipped_pages`, `tags_outside_rows` and `tags_cut_by_row_end`.
+  `openqbw schema` prints them. `tags_seen` counts only the other tags.
 - Read the company database directly from zlib-compressed QBB backups
   (`openqbw catalog books.qbb`, `Reader::open`). A backup is recognised by its
   compound-file signature, not its extension. Thanks to @lems111 for the
