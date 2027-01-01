@@ -97,7 +97,10 @@ fn verify_reports_values_and_has_no_regression_baseline() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("Phase 5"), "{stdout}");
-    assert!(stdout.contains("position-based and unverified"), "{stdout}");
+    assert!(
+        stdout.contains("source_table is the page-header owner"),
+        "{stdout}"
+    );
     assert!(stdout.contains("sum of decoded values"), "{stdout}");
     assert!(
         stdout.contains("value_sum=380.55 (sum of decoded line values, not invoice totals"),
@@ -159,7 +162,7 @@ fn sqlite_export_writes_exact_values_raw_hex_and_the_attribution_note() {
     );
     assert_eq!(
         meta(&conn, "source_table_attribution").as_deref(),
-        Some("position-based, unverified")
+        Some("page-header owner")
     );
 }
 
@@ -194,7 +197,7 @@ fn csv_export_writes_exact_values_and_the_attribution_note() {
     assert_eq!(&cols[5..8], ["23817", "7", "window_scan"], "{second}");
     let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(
-        manifest.contains("\"source_table_attribution\": \"position-based, unverified\""),
+        manifest.contains("\"source_table_attribution\": \"page-header owner\""),
         "{manifest}"
     );
 }
@@ -794,4 +797,29 @@ fn damaged_qbb_backup_fails_with_a_backup_error() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot read QBB backup"), "{err}");
+}
+
+#[test]
+fn exports_say_that_audit_records_are_not_a_ledger() {
+    let dir = tmp("audit");
+    let input = fixture("synthetic-audit.qbw");
+    let db = dir.join("out.sqlite");
+    let out = openqbw(&["export".as_ref(), os(&input), os(&db)]);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("audit history, not a ledger"), "{stdout}");
+    assert!(
+        stderr(&out).contains("2 of 4 records are audit history"),
+        "{}",
+        stderr(&out)
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        meta(&conn, "count.line_items.audit_history_records").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        meta(&conn, "count.headers.unattributed_records").as_deref(),
+        Some("1")
+    );
 }

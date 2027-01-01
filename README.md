@@ -22,6 +22,12 @@ If OpenQBW is useful to you, starring the repo helps other people find it.
 
 ## Status
 
+**OpenQBW is a limited reader for now. It returns the table catalog and
+audit-trail records. It does not return your ledger.** On the files checked, the
+line items and transaction headers come from the `abmc_audit_*` tables: they are
+history, including earlier versions of transactions, and must not be totalled or
+imported as books. The current transaction tables are not decoded.
+
 OpenQBW is in active development. The current code can:
 
 - Open a `.qbw` file, checking its magic, version and page checksums, and
@@ -30,20 +36,17 @@ OpenQBW is in active development. The current code can:
   best candidate key and their records are flagged.
 - Enumerate user tables via the SA17 `SYSTABLE` catalog.
 - Parse the `SYSCOLUMN`, `SYSINDEX` and `SYSOBJECT` system catalogs.
-- Extract **line items** and **transaction headers** at row granularity.
-  Line items come from many tables (130 on the Rock Castle sample), not only
-  invoices.
-- Attribute pages to tables by position. The attribution is unverified; see
-  below.
-- Export transactions and line items to SQLite, CSV or IIF. The catalog is
+- Extract **audit-trail records**, as line items and transaction headers, each
+  naming the table that owns its page.
+- Export these records to SQLite, CSV or IIF. The catalog is
   exported in CSV only (`catalog.csv`); SQLite does not carry it.
 
 Each line item carries its numeric value field, decoded by structure (the
 SQL Anywhere NUMERIC layout) as an exact decimal. A field that does not fit
 the layout, or sits on a 512-byte sector boundary, keeps its raw bytes and is
 counted. That the value is the line's amount is not established. `source_table`
-is a position-based attribution that is unverified: a content-based check
-agrees with it on 0.3% of pages on the Rock Castle sample. A line item whose
+is the owner table read from the page header; when it cannot be read it is
+`None` on a line item and `"unknown"` on a transaction header. A line item whose
 anchor straddles a sector boundary may not be read (about 4.5% of line items
 on the Rock Castle sample); the `sector_boundary_anchors` warning counts them.
 Reads are strict by default and stop at the first record the reader cannot
@@ -55,6 +58,15 @@ line-item value layout in section 5.2 and the open questions in section 8.
 
 ## Known issues
 
+- On the files checked, `transactions()` and `line_items()` read the audit trail
+  (`abmc_audit_lineitem`), not the current transaction tables. The audit trail
+  keeps earlier versions of lines, so these records are not a ledger: do not
+  total them. The `abmc_*_header` and `abmc_*_lineitem` tables are not decoded.
+  Evidence: [SPECIFICATION.md](SPECIFICATION.md) section 5.4.
+- Header pages are still chosen by page position, which is often wrong, so
+  `transactions()` returns only some of the header anchors in a file.
+- Column lists are incomplete: most `SYSCOLUMN` rows are not recovered, so
+  `openqbw schema` shows partial schemas.
 - QBB backups: only `Compression_Format=Deflate_ZLIB;` is read. Another
   `Compression_Format` returns `Error::Backup`. The version field after it is
   not checked, and members other than the company file are not read or
@@ -83,17 +95,15 @@ line-item value layout in section 5.2 and the open questions in section 8.
 ## Use cases
 
 - **Data liberation for users leaving the QuickBooks Desktop ecosystem.**
-  Export your transactions to CSV, SQLite, or IIF so you can move
-  them to another accounting package, or just keep an offline copy
-  for the legally required retention period after the SaaS subscription
-  lapses.
+  This is the goal, not what works today: the exports hold audit-trail
+  records, which cannot be moved into another accounting package as books.
 - **Forensic accounting and litigation support.** Read a `.qbw` file
   without owning a QuickBooks license, including offline copies on
   machines where the QB application has been uninstalled.
 - **Audit and discovery.** Inventory tables, indexes, row counts,
   and surface gaps that suggest deleted records or schema drift.
-- **Long-term archival.** Keep an open-format snapshot of the books
-  every fiscal year, independent of Intuit's product roadmap.
+- **Long-term archival.** Keep an open-format copy of the table catalog and
+  audit-trail records next to the original file. It is not a copy of the books.
 
 ## Install
 
@@ -164,7 +174,7 @@ $ openqbw --lenient catalog mybooks.qbw
 # Columns recovered for one table
 $ openqbw --lenient schema mybooks.qbw abmc_invoice_header
 
-# Export transactions and line items to SQLite for inspection in any
+# Export audit-trail transactions and line items to SQLite for inspection in any
 # SQL tool (DB Browser, Datasette, pandas, ...). The output is built in a
 # temporary file and replaces the destination only when the export succeeds;
 # the command refuses to write over the input file or a QuickBooks file.
@@ -206,7 +216,7 @@ the names are the warning codes (`records_outside_live_rows`,
 `invalid_root_pages`, `keystream_unverified_pages`,
 `low_confidence_sector_pages`, `unconfirmed_directory_pages`, `opaque_pages`,
 `compressed_pages`,
-`undecoded_values`, `sector_boundary_anchors`, `attribution_gap`) plus `headers.duplicate_header_ids` and
+`audit_history_records`, `undecoded_values`, `sector_boundary_anchors`, `attribution_gap`) plus `headers.duplicate_header_ids` and
 `headers.duplicate_header_ids_conflicting_types`. Each scan's usual counts
 are written even when zero. The totals a count is out of (`..._decoded`,
 `..._extent`, `..._total`) and the `undecoded_values_*` breakdown appear
@@ -231,8 +241,8 @@ needs a `DATE` column, so its dates are converted with an offset fitted to
 one sample and not checked against a date known from another source; they
 are empty when no line has a date. Python `txn_date_days_since_unix` is
 converted the same way. `transactions.value_sum` is the exact sum of the
-decoded line values of one parent, not an invoice total. `source_table` is
-position-based and unverified; exports record that in
+decoded line values of one parent, not an invoice total. `source_table` is the
+page-header owner of the record's page; exports record that in
 `meta.source_table_attribution` and in `manifest.json`.
 
 ## Library usage
@@ -245,10 +255,11 @@ let lines = reader.line_items()?;
 for w in &lines.warnings {
     eprintln!("warning: {w}");
 }
+// These are audit-history lines, not a ledger: do not total them.
 // `value` is an exact `Decimal`; `None` means it was not decoded, not zero.
-let decoded = openqbw::Decimal::checked_sum(lines.items.iter().filter_map(|li| li.value));
-let undecoded = lines.items.iter().filter(|li| li.value.is_none()).count();
-println!("sum of decoded values: {decoded:?}; {undecoded} lines not decoded");
+for li in lines.items.iter().take(5) {
+    println!("{:?} {:?}", li.source_table, li.value);
+}
 # Ok::<(), openqbw::Error>(())
 ```
 

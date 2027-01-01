@@ -247,7 +247,8 @@ fn flag_names(flags: &[openqbw_rs::RecordFlag]) -> Vec<String> {
     flags.iter().map(|f| f.as_str().to_owned()).collect()
 }
 
-/// A line item.
+/// A line item. On the files checked it is audit history
+/// (`abmc_audit_lineitem`), not a ledger line.
 #[pyclass(module = "openqbw", frozen, get_all)]
 struct LineItem {
     /// Parent transaction QB-ID (16 characters); the SQLite and CSV exports
@@ -265,6 +266,7 @@ struct LineItem {
     counter: Option<u32>,
     date_source: String,
     txn_date_days_since_unix: Option<i64>,
+    /// The table that owns the record's page; `None` when it cannot be read.
     source_table: Option<String>,
     page_number: u64,
     page_offset: usize,
@@ -336,7 +338,9 @@ impl LineItem {
     }
 }
 
-/// A transaction header.
+/// A transaction header. On the files checked it is audit history, not a
+/// current transaction. `source_table` is `"unknown"` when the page's owner
+/// cannot be read.
 #[pyclass(module = "openqbw", frozen, get_all)]
 struct Transaction {
     qb_id: String,

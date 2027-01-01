@@ -16,8 +16,10 @@
 //! `0E 00 10 <16 base62>` - the SA17 type-tagged string header for a
 //! 16-byte ASCII field.
 //!
-//! Header pages are selected via [`PageAttribution`] by suffix-matching
-//! the owning table name against `_header`.
+//! Header pages are selected via [`PageAttribution`], which guesses a page's
+//! table from its position, by suffix-matching that name against `_header`.
+//! The guess is often wrong: `source_table` comes from the page header, and on
+//! the files checked it is the audit trail.
 
 use opensqlany::{ApModel, PageStore};
 
@@ -25,7 +27,10 @@ use crate::date::{DateScan, DateSource, scan_date_counter};
 use crate::decode::{DecodedPage, Directory};
 use crate::error::Error;
 use crate::page_attribution::PageAttribution;
-use crate::scan::{ReadOptions, RecordFlag, Scan, Warning, WarningKind, for_each_extent_page};
+use crate::page_owner::{OwnerTables, UNKNOWN_SOURCE_TABLE};
+use crate::scan::{
+    ReadOptions, RecordFlag, Scan, Warning, WarningKind, for_each_extent_page, note_source_tables,
+};
 
 const PAGE_DATA_END: usize = 0xFF0;
 const QB_ID_LEN: usize = 16;
@@ -38,7 +43,10 @@ const HEADER_SUFFIX: &str = "_header";
 pub struct TransactionHeader {
     /// Row QB-ID (16 base62 chars) - primary key of the transaction.
     pub qb_id: String,
-    /// Owning `SYSTABLE` name (e.g. `abmc_invoice_header`).
+    /// `SYSTABLE` name of the table that owns the record's page, from the
+    /// owner id in the page header; `"unknown"` when it cannot be read. On
+    /// the files checked it is the audit trail, `abmc_audit_lineitem`, so the
+    /// record is history and not a current transaction.
     pub source_table: String,
     /// SA17 transaction date (SA-day), set only when `date_source` is
     /// [`DateSource::WindowScan`].
@@ -83,10 +91,10 @@ impl TransactionHeader {
         self.txn_date_raw.and_then(crate::date::sa_day_to_unix_day)
     }
 
-    /// QB transaction type derived from the source table name by
-    /// stripping the `abmc_` prefix and `_header` suffix.
-    /// E.g. `abmc_invoice_header` -> `invoice`,
-    /// `abmc_general_journal_header` -> `general_journal`.
+    /// The source table name without its `abmc_` prefix and `_header` suffix:
+    /// `abmc_invoice_header` -> `invoice`. An audit-trail record gives
+    /// `audit_lineitem` and an unreadable owner `unknown`; neither is a
+    /// transaction type, which the reader does not decode.
     pub fn txn_type(&self) -> &str {
         let s = self.source_table.as_str();
         let s = s.strip_prefix("abmc_").unwrap_or(s);
@@ -106,6 +114,7 @@ pub(crate) fn scan_transaction_headers(
     store: &PageStore,
     model: &ApModel,
     attribution: &PageAttribution,
+    owners: &OwnerTables,
     options: &ReadOptions,
 ) -> Result<Scan<TransactionHeader>, Error> {
     let mut scan = Scan::default();
@@ -122,22 +131,19 @@ pub(crate) fn scan_transaction_headers(
         },
         |decoded, scan| {
             let pn = decoded.pn();
-            let source_table = attribution
-                .attribute(pn)
-                .map(|e| e.name.clone())
-                .unwrap_or_default();
+            let source_table = owners.table_of(decoded).unwrap_or(UNKNOWN_SOURCE_TABLE);
             // Prefer the slotted-page row scan when a confirmed directory
             // exists; it emits at most one record per row and keeps the
             // date search inside the row. Otherwise use the linear scan.
             let before = scan.items.len();
-            match scan_page_slotted(decoded, &source_table, &mut scan.items)? {
+            match scan_page_slotted(decoded, source_table, &mut scan.items)? {
                 SlottedOutcome::Read { rows_without_id: n } => rows_without_id += n,
                 outcome => {
                     unconfirmed += (outcome == SlottedOutcome::Unconfirmed) as u64;
                     scan_page(
                         &decoded.bytes()[..PAGE_DATA_END],
                         pn,
-                        &source_table,
+                        source_table,
                         &mut scan.items,
                     );
                     for h in &mut scan.items[before..] {
@@ -162,6 +168,12 @@ pub(crate) fn scan_transaction_headers(
                 rows: rows_without_id,
             }));
     }
+    note_source_tables(
+        &mut scan.warnings,
+        scan.items
+            .iter()
+            .map(|h| Some(h.source_table.as_str()).filter(|t| *t != UNKNOWN_SOURCE_TABLE)),
+    );
     Ok(scan)
 }
 

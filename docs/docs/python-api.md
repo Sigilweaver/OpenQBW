@@ -38,8 +38,8 @@ returned `Reader`.
 | `attribution_gap` | `str \| None` | Why page-to-table attribution is unavailable, as a snake_case code, or `None`. |
 | `tables()` | `ScanReport[Table]` | SYSTABLE catalog rows. |
 | `indexes()` | `ScanReport[Index]` | SYSINDEX entries. |
-| `line_items()` | `ScanReport[LineItem]` | Line items, attributed to a source table by page position (unverified). |
-| `transactions()` | `ScanReport[Transaction]` | Transaction headers. |
+| `line_items()` | `ScanReport[LineItem]` | Line items. Audit history on the files checked, not a ledger. |
+| `transactions()` | `ScanReport[Transaction]` | Transaction headers. Audit history on the files checked. |
 
 ## `ScanReport`
 
@@ -93,8 +93,10 @@ fitted to one sample and not checked against a date known from another
 source. The raw value is `txn_date_raw`; CSV and SQLite exports carry only
 that.
 
-The value is not established as the line amount, and `source_table` is a
-position-based, unverified attribution. A value field that does not fit the
+On the files checked these records come from the audit trail
+(`abmc_audit_lineitem`), which keeps earlier versions of lines: do not total
+them. `source_table` is the table that owns the record's page, `None` when it
+cannot be read. The value is not established as the line amount. A value field that does not fit the
 SQL Anywhere NUMERIC layout, or sits on a 512-byte sector boundary, is
 undecoded; `value_undecoded` is then one of `zero_length`, `digit_over_99`,
 `exponent_out_of_range` or `sector_boundary`.
@@ -112,6 +114,10 @@ for w in lines.warnings:
 `qb_id`, `source_table`, `txn_type`, `txn_date_raw`, `counter`,
 `date_source`, `txn_date_days_since_unix` (offset-fitted and unverified, as
 above), `page_number`, `page_offset`, `flags`.
+
+`source_table` is the table that owns the record's page, `"unknown"` when it
+cannot be read. On the files checked it is `abmc_audit_lineitem`, so `txn_type`,
+which is derived from it, is `audit_lineitem` and not a transaction type.
 
 ```python
 for h in r.transactions()[:3]:

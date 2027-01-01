@@ -14,6 +14,12 @@
 //! | 6 | `E` | `abmc_general_journal_inventory_lineitem`: a balanced pair |
 //! | 7 | `E` | same table; with `bad_record`, one anchor with value length byte 0x5A |
 //!
+//! Every row page from 4 on has a page header naming its owner table, and
+//! every `SYSTABLE` row carries that table's id in its prefix.
+//!
+//! The audit variant ([`synthetic_qbw_audit`]) gives page 5 to
+//! `abmc_audit_lineitem`, and pages 4 and 6 to ids no table has.
+//!
 //! The counts variant ([`synthetic_qbw_counts`]) adds a bogus `SYSTABLE` row
 //! (as [`synthetic_qbw_bad_root`]), a line on page 5 whose quantity is 3.0,
 //! and page 8, the `abmc_bill_header` table, which repeats the header ID of
@@ -34,13 +40,13 @@ pub const SA_DAY: u32 = 23_817;
 /// The fixture as bytes. With `bad_record`, page 7 holds a line-item anchor
 /// followed by a value length byte above 10.
 pub fn synthetic_qbw(bad_record: bool) -> Vec<u8> {
-    build(bad_record, false, false)
+    build(bad_record, false, false, false)
 }
 
 /// The fixture with a fourth `SYSTABLE` row, `abmc_bogus`, whose
 /// `data_root_page` is page 1, the `@` calibration page.
 pub fn synthetic_qbw_bad_root() -> Vec<u8> {
-    build(false, true, false)
+    build(false, true, false, false)
 }
 
 /// The fixture with one of each countable condition: an invalid root page, a
@@ -48,10 +54,17 @@ pub fn synthetic_qbw_bad_root() -> Vec<u8> {
 /// header pages under two transaction types (the first, in page order, is
 /// `abmc_invoice_header`).
 pub fn synthetic_qbw_counts() -> Vec<u8> {
-    build(false, true, true)
+    build(false, true, true, false)
 }
 
-fn build(bad_record: bool, bad_root: bool, counts: bool) -> Vec<u8> {
+/// The fixture where page 5 belongs to the audit trail and the owners of
+/// pages 4 and 6 are not in the catalog. Page position still says what it does
+/// in [`synthetic_qbw`].
+pub fn synthetic_qbw_audit() -> Vec<u8> {
+    build(false, false, false, true)
+}
+
+fn build(bad_record: bool, bad_root: bool, counts: bool, audit: bool) -> Vec<u8> {
     let mut pages: Vec<Vec<u8>> = Vec::new();
     pages.push(superblock());
     pages.push(encode(&[0u8; PAGE], 1, b'@', [3, 5, 7, 9, 11, 13, 15, 17]));
@@ -80,11 +93,28 @@ fn build(bad_record: bool, bad_root: bool, counts: bool) -> Vec<u8> {
     if counts {
         put_systable_row(&mut systable, 0x600, 104, "abmc_bill_header", 8, 8);
     }
+    for (at, id) in [
+        (0x100, HEADER_TABLE),
+        (0x200, LINE_TABLE),
+        (0x300, JOURNAL_TABLE),
+    ] {
+        put_owner_id(&mut systable, at, id);
+    }
+    if counts {
+        put_owner_id(&mut systable, 0x600, BILL_TABLE);
+    }
+    if audit {
+        // No data root: the row names page owners and moves no page position.
+        put_systable_row(&mut systable, 0x700, 105, "abmc_audit_lineitem", 0, 0);
+        put_owner_id(&mut systable, 0x700, AUDIT_TABLE);
+    }
+    let owner = |normal: u32, in_audit: u32| if audit { in_audit } else { normal };
     pages.push(e_page(systable, 2));
     pages.push(e_page(vec![0u8; PAGE], 3));
 
     let mut header = vec![0u8; PAGE];
     put_header(&mut header, 0x400, HEADER_ID, 41);
+    put_page_header(&mut header, 4, owner(HEADER_TABLE, 999));
     pages.push(e_page(header, 4));
 
     let mut invoice = vec![0u8; PAGE];
@@ -112,6 +142,7 @@ fn build(bad_record: bool, bad_root: bool, counts: bool) -> Vec<u8> {
         );
         invoice[0x800 + 21..0x800 + 25].copy_from_slice(&3.0f32.to_le_bytes());
     }
+    put_page_header(&mut invoice, 5, owner(LINE_TABLE, AUDIT_TABLE));
     pages.push(e_page(invoice, 5));
 
     let mut journal = vec![0u8; PAGE];
@@ -129,6 +160,7 @@ fn build(bad_record: bool, bad_root: bool, counts: bool) -> Vec<u8> {
         b"ITEM000000000004",
         [0x02, 0xC0, 0x2D, 0x01],
     );
+    put_page_header(&mut journal, 6, owner(JOURNAL_TABLE, 999));
     pages.push(e_page(journal, 6));
 
     let mut tail = vec![0u8; PAGE];
@@ -141,11 +173,13 @@ fn build(bad_record: bool, bad_root: bool, counts: bool) -> Vec<u8> {
             [0x5A, 0x01, 0x02, 0x03],
         );
     }
+    put_page_header(&mut tail, 7, JOURNAL_TABLE);
     pages.push(e_page(tail, 7));
 
     if counts {
         let mut bill = vec![0u8; PAGE];
         put_header(&mut bill, 0x400, HEADER_ID, 42);
+        put_page_header(&mut bill, 8, BILL_TABLE);
         pages.push(e_page(bill, 8));
     }
 
@@ -200,6 +234,26 @@ fn encode(plain: &[u8], pn: u64, ty: u8, steps: [u8; 8]) -> Vec<u8> {
 fn seal(p: &mut [u8]) {
     let crc = crc32fast::hash(&p[..0xFFC]);
     p[0xFFC..].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Owner ids of the fixture's tables.
+const HEADER_TABLE: u32 = 3001;
+const LINE_TABLE: u32 = 3002;
+const JOURNAL_TABLE: u32 = 3003;
+const BILL_TABLE: u32 = 3004;
+const AUDIT_TABLE: u32 = 3005;
+
+/// The table id in the prefix of the `SYSTABLE` row tagged at `at`.
+fn put_owner_id(p: &mut [u8], at: usize, id: u32) {
+    p[at - 30..at - 26].copy_from_slice(&id.to_le_bytes());
+}
+
+/// The page header of row page `pn`, in sector 0 and stored rotated: it starts
+/// 101 bytes into the sector.
+fn put_page_header(p: &mut [u8], pn: u32, owner: u32) {
+    p[101..105].copy_from_slice(&pn.to_le_bytes());
+    p[101 + 16] = 0x04;
+    p[101 + 24..101 + 28].copy_from_slice(&owner.to_le_bytes());
 }
 
 fn put_systable_row(p: &mut [u8], at: usize, tid: u32, name: &str, root: u32, last: u32) {

@@ -4,6 +4,13 @@ This guide shows how to use OpenQBW to extract your books from a
 `.qbw` file in a format you can take to another accounting product
 or hand to your accountant.
 
+**OpenQBW cannot yet extract your books.** It returns the table catalog and
+audit-trail records (`abmc_audit_*` tables), which include earlier versions of
+transactions. They are not a ledger: totals will not match QuickBooks, and
+importing them into another product would create wrong books. Until the current
+transaction tables are decoded, migrate from QuickBooks' own exports and keep
+the `.qbw` file. The steps below show what OpenQBW can read.
+
 ## Step 1: Make a backup
 
 Copy the `.qbw` file to a working directory. OpenQBW is read-only,
@@ -57,24 +64,19 @@ $ openqbw --lenient migrate mybooks.qbw --format iif --placeholder-accounts --ou
 
 The IIF file has only placeholder accounts: every transaction posts to
 `Accounts Receivable` and every split line to a source-table name, and the
-values are not established as line amounts. Expect to remap accounts after an
-import; do not treat it as a finished migration.
+values are not established as line amounts. It holds audit history, so do not
+import it into books.
 
 The output is built in a temporary file and replaces the destination only on
 success. The commands refuse to write over the input file or a QuickBooks
 file.
 
-## Step 5: Verify
+## Step 5: Read the export for what it is
 
-Open the export in your target tool and reconcile a few totals
-against what QuickBooks itself reported (a saved P&L PDF, a
-sales-by-customer report, or a trial balance) before relying on
-the export.
-
-OpenQBW keeps values as exact decimals (it does not introduce
-floating-point rounding). The value is the line's numeric value
-field; that it is the line amount is not established, so reconcile
-before relying on it.
+Do not expect the totals to match a saved P&L, sales report or trial balance:
+the records are history, not current transactions. OpenQBW keeps values as
+exact decimals, and the value is the line's numeric value field; that it is the
+line amount is not established.
 
 ## Mapping notes
 

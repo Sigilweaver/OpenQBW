@@ -38,8 +38,10 @@ class ScanReport(Generic[_T]):
 
 class LineItem:
     """A line item. `value` is the numeric value field, exact; `None` means not
-    decoded, never zero. It is not established as the line's amount, and
-    `source_table` is a position-based, unverified attribution."""
+    decoded, never zero. It is not established as the line's amount.
+    `source_table` is the table that owns the record's page, `None` when it
+    cannot be read. On the files checked it is `abmc_audit_lineitem`: audit
+    history, including earlier versions of lines, not a ledger."""
 
     qb_id_parent: str
     item_qb_id: Optional[str]
@@ -57,6 +59,10 @@ class LineItem:
     def to_dict(self) -> dict[str, Any]: ...
 
 class Transaction:
+    """A transaction header. `source_table` is the table that owns the record's
+    page, `"unknown"` when it cannot be read. On the files checked it is
+    `abmc_audit_lineitem`: audit history, not a current transaction."""
+
     qb_id: str
     source_table: str
     txn_type: str
