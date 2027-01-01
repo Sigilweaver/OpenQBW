@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which resolves to the latest archived version, instead of the DOI of the
   0.1.1 version record.
 
+### Fixed
+
+- `line_items()` returned nothing on two Enterprise-era files (`flags_06`
+  0x29), which put a 4-byte field between the parent ID and the quantity. The
+  reader now accepts that anchor. As on other files checked, these lines come
+  from the audit trail (see Known issues in the README).
+
 ## [0.2.0] - 2026-11-01
 
 Built on opensqlany 0.3.0, fetched from crates.io. `Cargo.lock` is committed.

@@ -4,7 +4,13 @@
 //! `00 00 00 00 10 <16 ASCII base62 chars> 00 00 80 3F` where the 16 chars
 //! are the parent transaction's QB-ID and the trailing bytes are a
 //! `float32(1.0)` quantity. Immediately after the anchor sits a numeric
-//! value field and a date/counter pair.
+//! value field and a date/counter pair. Some files hold a 4-byte field of
+//! unknown meaning between the ID and the quantity, which makes the anchor
+//! 29 bytes (see `SPECIFICATION.md` section 5.2).
+//!
+//! On the files where the anchors' pages have been identified, they sit in
+//! `abmc_audit_lineitem`, the audit trail, so one line of a transaction can
+//! appear once per saved version. `SPECIFICATION.md` section 5.3.
 //!
 //! The value field is the SQL Anywhere NUMERIC encoding, laid out as
 //! `[k][ctrl][k digit bytes]`:
@@ -45,6 +51,8 @@ use crate::date::{DateScan, DateSource, sa_day_to_unix_day, scan_date_counter};
 
 const PAGE_DATA_END: usize = 0xFF0;
 const ANCHOR_LEN: usize = 25;
+/// Width of the optional field between the parent ID and the quantity.
+const EXTRA_LEN: usize = 4;
 const QB_ID_LEN: usize = 16;
 const F32_ONE: [u8; 4] = [0x00, 0x00, 0x80, 0x3F];
 const PARENT_PREFIX: [u8; 5] = [0x00, 0x00, 0x00, 0x00, 0x10];
@@ -291,6 +299,12 @@ pub(crate) fn scan_lineitems(
     }
     let (mut outside_live_rows, mut other_quantity, mut sector_boundary_anchors) =
         (0u64, 0u64, 0u64);
+    // What only the 29-byte layout would find. It counts once the file is
+    // known to use that layout, from a live anchor with quantity 1.0;
+    // elsewhere the shape is chance. A file whose long lines all have other
+    // quantities is therefore not warned about.
+    let (mut long_seen, mut long_other, mut long_boundary, mut long_outside) =
+        (false, 0u64, 0u64, 0u64);
     for_each_extent_page(
         store,
         model,
@@ -305,6 +319,10 @@ pub(crate) fn scan_lineitems(
             outside_live_rows += found.outside_live_rows;
             other_quantity += found.other_quantity;
             sector_boundary_anchors += found.sector_boundary;
+            long_seen |= found.long_seen;
+            long_other += found.long_other_quantity;
+            long_boundary += found.long_sector_boundary;
+            long_outside += found.long_outside_live_rows;
             for r in found.records {
                 match r {
                     Ok(li) => scan.items.push(li),
@@ -314,6 +332,11 @@ pub(crate) fn scan_lineitems(
             Ok(())
         },
     )?;
+    if long_seen {
+        other_quantity += long_other;
+        sector_boundary_anchors += long_boundary;
+        outside_live_rows += long_outside;
+    }
     if outside_live_rows > 0 {
         scan.warnings
             .push(Warning::new(WarningKind::RecordsOutsideLiveRows {
@@ -375,6 +398,13 @@ struct PageLineItems {
     other_quantity: u64,
     /// Anchors cut by a sector boundary that could not be read.
     sector_boundary: u64,
+    /// A live anchor is 29 bytes long.
+    long_seen: bool,
+    /// As `other_quantity` and `sector_boundary`, for what only the 29-byte
+    /// anchor explains.
+    long_other_quantity: u64,
+    long_sector_boundary: u64,
+    long_outside_live_rows: u64,
 }
 
 /// What a page scan found besides the parsed records.
@@ -386,6 +416,12 @@ struct PageScan {
     /// Offsets of anchors cut by a sector boundary: the prefix and ID
     /// characters before the boundary match, but the whole anchor does not.
     sector_boundary: Vec<usize>,
+    /// As `other_quantity`, read from the 29-byte anchor's quantity position.
+    long_other_quantity: Vec<usize>,
+    /// Cut anchors that only the 29-byte length reaches past the boundary.
+    long_sector_boundary: Vec<usize>,
+    /// Offsets of the parsed anchors that are 29 bytes long.
+    long_anchors: Vec<usize>,
 }
 
 /// Parse the line items on `decoded`, flag them for the page's decode
@@ -422,21 +458,40 @@ fn page_lineitems(decoded: &DecodedPage, source: Option<String>) -> Result<PageL
         outside_live_rows: 0,
         other_quantity: 0,
         sector_boundary: 0,
+        long_seen: page_scan.long_anchors.iter().any(|&o| is_live(o)),
+        long_other_quantity: 0,
+        long_sector_boundary: 0,
+        long_outside_live_rows: 0,
     };
-    for offset in page_scan.other_quantity {
-        if is_live(offset) {
-            out.other_quantity += 1;
-        } else {
-            out.outside_live_rows += 1;
+    let count = |offsets: Vec<usize>, live: &mut u64, outside: &mut u64| {
+        for offset in offsets {
+            if is_live(offset) {
+                *live += 1;
+            } else {
+                *outside += 1;
+            }
         }
-    }
-    for offset in page_scan.sector_boundary {
-        if is_live(offset) {
-            out.sector_boundary += 1;
-        } else {
-            out.outside_live_rows += 1;
-        }
-    }
+    };
+    count(
+        page_scan.other_quantity,
+        &mut out.other_quantity,
+        &mut out.outside_live_rows,
+    );
+    count(
+        page_scan.sector_boundary,
+        &mut out.sector_boundary,
+        &mut out.outside_live_rows,
+    );
+    count(
+        page_scan.long_other_quantity,
+        &mut out.long_other_quantity,
+        &mut out.long_outside_live_rows,
+    );
+    count(
+        page_scan.long_sector_boundary,
+        &mut out.long_sector_boundary,
+        &mut out.long_outside_live_rows,
+    );
     for r in found {
         let mut li = match r {
             Ok(li) => li,
@@ -449,11 +504,12 @@ fn page_lineitems(decoded: &DecodedPage, source: Option<String>) -> Result<PageL
             out.outside_live_rows += 1;
             continue;
         }
+        let len = anchor_len(decoded.bytes(), li.page_offset).unwrap_or(ANCHOR_LEN);
         // A record reads up to 96 bytes before its anchor (item ID) and 64
         // bytes after its payload (date); flag it when any of those bytes
         // came from an unconfirmed keystream or a weak sector.
-        let span = li.page_offset.saturating_sub(96)
-            ..(li.page_offset + ANCHOR_LEN + 64).min(PAGE_DATA_END);
+        let span =
+            li.page_offset.saturating_sub(96)..(li.page_offset + len + 64).min(PAGE_DATA_END);
         li.flags.extend(decoded.flags_for(span));
         li.source_table = source.clone();
         out.records.push(Ok(li));
@@ -470,7 +526,8 @@ fn page_lineitems(decoded: &DecodedPage, source: Option<String>) -> Result<PageL
 /// that record and is not returned. The same goes for anchors cut by a
 /// sector boundary (see [`PageScan::sector_boundary`]).
 fn scan_page(body: &[u8], pn: u64, out: &mut Vec<Result<LineItem, Error>>) -> PageScan {
-    let mut other_quantity = Vec::new();
+    let mut other_quantity: Vec<usize> = Vec::new();
+    let mut long_other_quantity: Vec<usize> = Vec::new();
     if body.len() < ANCHOR_LEN {
         return PageScan::default();
     }
@@ -489,53 +546,72 @@ fn scan_page(body: &[u8], pn: u64, out: &mut Vec<Result<LineItem, Error>>) -> Pa
             pos += 1;
             continue;
         }
-        // Verify trailing float32(1.0). Any other plausible quantity is
+        // Verify the float32(1.0) quantity. Any other plausible quantity is
         // counted: the record may be a real line this decoder cannot read.
-        let qty = &body[pos + 5 + QB_ID_LEN..pos + ANCHOR_LEN];
-        if qty != F32_ONE {
-            let q = f32::from_le_bytes([qty[0], qty[1], qty[2], qty[3]]);
-            if plausible_quantity(q)
-                && other_quantity
-                    .last()
-                    .is_none_or(|&last| pos - last >= ANCHOR_LEN)
+        let Some(len) = anchor_len(body, pos) else {
+            let at = pos + 5 + QB_ID_LEN;
+            let (at, found) = if is_extra_field(&body[at..at + EXTRA_LEN]) {
+                (at + EXTRA_LEN, &mut long_other_quantity)
+            } else {
+                (at, &mut other_quantity)
+            };
+            if body
+                .get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .is_some_and(|b| plausible_quantity(f32::from_le_bytes(b)))
+                && found.last().is_none_or(|&last| pos - last >= ANCHOR_LEN)
             {
-                other_quantity.push(pos);
+                found.push(pos);
             }
             pos += 1;
             continue;
-        }
-        start.push(pos);
-        pos += ANCHOR_LEN;
+        };
+        start.push((pos, len));
+        pos += len;
     }
 
-    other_quantity.retain(|&c| start.iter().all(|&a| c.abs_diff(a) >= ANCHOR_LEN));
-    let mut sector_boundary = cut_anchors(body);
-    sector_boundary.retain(|&c| start.iter().all(|&a| c.abs_diff(a) >= ANCHOR_LEN));
+    let apart = |c: &usize| start.iter().all(|&(a, _)| c.abs_diff(a) >= ANCHOR_LEN);
+    other_quantity.retain(apart);
+    long_other_quantity.retain(apart);
+    let mut sector_boundary = cut_anchors(body, ANCHOR_LEN);
+    sector_boundary.retain(apart);
+    // A 29-byte anchor can be cut although it starts further back.
+    let mut long_sector_boundary = cut_anchors(body, ANCHOR_LEN + EXTRA_LEN);
+    // These start so far back that the extra field is before the boundary,
+    // so it must be there.
+    long_sector_boundary.retain(|&c| {
+        apart(&c)
+            && c % SECTOR_SIZE <= SECTOR_SIZE - ANCHOR_LEN
+            && is_extra_field(&body[c + 5 + QB_ID_LEN..c + ANCHOR_LEN])
+    });
+    let long_anchors = start
+        .iter()
+        .filter(|&&(_, len)| len > ANCHOR_LEN)
+        .map(|&(at, _)| at)
+        .collect();
 
     // Each record's search windows stop at its neighbours' anchors, so a
     // field of the previous or next record is never read as this one's.
-    let bounds: Vec<(usize, usize, usize)> = (0..start.len())
-        .map(|i| {
-            let floor = if i == 0 {
-                0
-            } else {
-                start[i - 1] + ANCHOR_LEN + 4
-            };
-            let ceil = start.get(i + 1).copied().unwrap_or(body.len());
-            (start[i], floor, ceil)
-        })
-        .collect();
-    for (anchor, floor, ceil) in bounds {
-        out.push(parse_anchor(body, pn, anchor, floor, ceil));
+    for (i, &(anchor, len)) in start.iter().enumerate() {
+        let floor = match i.checked_sub(1).map(|p| start[p]) {
+            Some((prev, prev_len)) => prev + prev_len + 4,
+            None => 0,
+        };
+        let ceil = start.get(i + 1).map_or(body.len(), |&(next, _)| next);
+        out.push(parse_anchor(body, pn, anchor, len, floor, ceil));
     }
     PageScan {
         other_quantity,
         sector_boundary,
+        long_other_quantity,
+        long_sector_boundary,
+        long_anchors,
     }
 }
 
-/// Offsets where an anchor would start in the last 24 bytes before a sector
-/// boundary (in-sector offsets 488 to 507): the 5-byte prefix matches and so
+/// Offsets where an anchor would start in the last `anchor_len - 1` bytes
+/// before a sector boundary (in-sector offsets 488 to 507 for the 25-byte
+/// anchor, from 484 for the 29-byte one): the 5-byte prefix matches and so
 /// does every ID character that lies before the boundary (all 16 from 488 to
 /// 491, fewer after), so only the boundary hides the rest. The bytes after
 /// the boundary are not examined, and neither are quantity bytes before it.
@@ -545,10 +621,10 @@ fn scan_page(body: &[u8], pn: u64, out: &mut Vec<Result<LineItem, Error>>) -> Pa
 ///
 /// The boundary inside the page body counts; the page's last sector ends
 /// at the trailer, past the body, so it has none.
-fn cut_anchors(body: &[u8]) -> Vec<usize> {
+fn cut_anchors(body: &[u8], anchor_len: usize) -> Vec<usize> {
     let mut found = Vec::new();
     for boundary in (SECTOR_SIZE..body.len()).step_by(SECTOR_SIZE) {
-        for pos in boundary - ANCHOR_LEN + 1..=boundary - 5 {
+        for pos in boundary - anchor_len + 1..=boundary - 5 {
             // The ID characters end at pos + 21; the quantity bytes after
             // them are not examined.
             let id_end = boundary.min(pos + 5 + QB_ID_LEN);
@@ -558,6 +634,28 @@ fn cut_anchors(body: &[u8]) -> Vec<usize> {
         }
     }
     found
+}
+
+/// Length of the line-item anchor whose 5-byte prefix is at `pos`, going by
+/// where the `float32(1.0)` quantity sits: 25, or 29 when a 4-byte field
+/// comes between the ID and the quantity. `None` when neither holds 1.0.
+fn anchor_len(body: &[u8], pos: usize) -> Option<usize> {
+    let at = pos + 5 + QB_ID_LEN;
+    let first = body.get(at..at + 4)?;
+    if first == F32_ONE {
+        Some(ANCHOR_LEN)
+    } else if is_extra_field(first) && body.get(at + 4..at + 8)? == F32_ONE {
+        Some(ANCHOR_LEN + EXTRA_LEN)
+    } else {
+        None
+    }
+}
+
+/// The shape of the field some files put before the quantity: a non-zero
+/// `u16`, a zero byte, then 0x00 or 0x80. Read as a float32 it is denormal,
+/// so no quantity has this shape.
+fn is_extra_field(b: &[u8]) -> bool {
+    matches!(b, [lo, hi, 0x00, 0x00 | 0x80] if (*lo, *hi) != (0, 0))
 }
 
 /// Whether `q`, read from the quantity position of an anchor-shaped record,
@@ -573,6 +671,7 @@ fn parse_anchor(
     body: &[u8],
     pn: u64,
     anchor_start: usize,
+    len: usize,
     floor: usize,
     ceil: usize,
 ) -> Result<LineItem, Error> {
@@ -581,7 +680,7 @@ fn parse_anchor(
         .expect("anchor guarded by is_base62")
         .to_owned();
 
-    let payload_start = anchor_start + ANCHOR_LEN;
+    let payload_start = anchor_start + len;
     let field = read_value(body, payload_start, pn, anchor_start)?;
 
     // Forward search for a date+counter pair after the value field.
@@ -987,6 +1086,109 @@ mod tests {
         let found = page_lineitems(&decoded, None).unwrap();
         assert!(found.records.is_empty());
         assert_eq!(found.other_quantity, 1);
+    }
+
+    /// An anchor with `extra` between the ID and the quantity `q`, then the
+    /// value field `02 40 0F 04`.
+    fn put_long_anchor(page: &mut [u8], at: usize, extra: [u8; 4], q: f32) {
+        put_anchor(page, at);
+        page[at + 21..at + 25].copy_from_slice(&extra);
+        page[at + 25..at + 29].copy_from_slice(&q.to_le_bytes());
+        page[at + 29..at + 33].copy_from_slice(&[0x02, 0x40, 0x0F, 0x04]);
+    }
+
+    #[test]
+    fn anchor_with_a_field_before_the_quantity_is_read() {
+        let mut body = vec![0xAAu8; PAGE_DATA_END];
+        put_long_anchor(&mut body, 100, [0x07, 0x00, 0x00, 0x00], 1.0);
+        put_long_anchor(&mut body, 200, [0x07, 0x00, 0x00, 0x80], 1.0);
+        put_anchor(&mut body, 300);
+        let mut out = Vec::new();
+        scan_page(&body, 7, &mut out);
+        let items: Vec<LineItem> = out.into_iter().map(Result::unwrap).collect();
+        assert_eq!(items.len(), 3);
+        for li in &items {
+            assert_eq!(li.value_raw, [0x02, 0x40, 0x0F, 0x04], "{}", li.page_offset);
+        }
+    }
+
+    #[test]
+    fn long_anchor_with_another_quantity_is_counted() {
+        let mut body = vec![0xAAu8; PAGE_DATA_END];
+        put_long_anchor(&mut body, 100, [0x07, 0x00, 0x00, 0x80], 3.0);
+        let mut out = Vec::new();
+        let found = scan_page(&body, 7, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(found.long_other_quantity, [100]);
+        assert!(found.other_quantity.is_empty());
+    }
+
+    #[test]
+    fn long_candidates_count_only_in_a_file_that_uses_the_long_anchor() {
+        let warnings = |with_long_record: bool| {
+            let mut plain = vec![0u8; 4096];
+            put_long_anchor(&mut plain, 0x100, [0x07, 0x00, 0x00, 0x80], 3.0);
+            put_anchor(&mut plain, 0x200);
+            if with_long_record {
+                put_long_anchor(&mut plain, 0x300, [0x07, 0x00, 0x00, 0x80], 1.0);
+            }
+            plain[0xF00..0xF04].copy_from_slice(&[0x00, 0x00, 0xD5, 0x0B]);
+            plain[0xFF2] = b'E';
+            for (i, b) in plain[..PAGE_DATA_END].iter_mut().enumerate() {
+                *b = b.wrapping_add(0x5Au8.wrapping_add(1 + (i / 512) as u8));
+            }
+            let mut bytes = vec![0u8; 4096];
+            bytes.extend(plain);
+            let store = crate::testutil::sealed_store(bytes);
+            let model = crate::testutil::lenient_model(&store);
+            let scan = scan_lineitems(&store, &model, None, &ReadOptions::strict()).unwrap();
+            let kinds: Vec<WarningKind> = scan.warnings.into_iter().map(|w| w.kind).collect();
+            kinds
+        };
+        let not_read = WarningKind::LineItemsNotRead { anchors: 1 };
+        assert!(warnings(true).contains(&not_read));
+        assert!(!warnings(false).contains(&not_read));
+    }
+
+    #[test]
+    fn only_the_known_field_shape_lengthens_the_anchor() {
+        for extra in [[0, 0, 0, 0], [0x07, 0, 0x01, 0], [0x07, 0, 0, 0x40]] {
+            let mut body = vec![0xAAu8; PAGE_DATA_END];
+            put_long_anchor(&mut body, 100, extra, 1.0);
+            assert_eq!(anchor_len(&body, 100), None, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn long_anchor_cut_by_a_boundary_is_counted_on_a_page_that_has_them() {
+        let mut body = vec![0xAAu8; PAGE_DATA_END];
+        put_long_anchor(&mut body, 100, [0x07, 0x00, 0x00, 0x80], 1.0);
+        // Starts 27 bytes before the boundary at 1024: the ID is whole, the
+        // quantity is not there.
+        let cut = 1024 - 27;
+        body[cut..cut + 5].copy_from_slice(&PARENT_PREFIX);
+        body[cut + 5..cut + 21].fill(b'Q');
+        body[cut + 21..cut + 25].copy_from_slice(&[0x07, 0x00, 0x00, 0x80]);
+        // The same start without the field is not a cut long anchor.
+        let other = 2048 - 27;
+        body[other..other + 5].copy_from_slice(&PARENT_PREFIX);
+        body[other + 5..other + 21].fill(b'Q');
+        let mut out = Vec::new();
+        let found = scan_page(&body, 7, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(found.long_sector_boundary, [cut]);
+        assert!(found.sector_boundary.is_empty());
+    }
+
+    #[test]
+    fn long_candidate_outside_live_rows_is_kept_apart() {
+        let mut page = slotted_page();
+        put_long_anchor(&mut page, 0x800, [0x07, 0x00, 0x00, 0x80], 3.0);
+        put_long_anchor(&mut page, 0xC10, [0x07, 0x00, 0x00, 0x80], 1.0);
+        let found = page_lineitems(&DecodedPage::from_plain(9, page), None).unwrap();
+        assert!(found.long_seen);
+        assert_eq!(found.long_outside_live_rows, 1);
+        assert_eq!(found.outside_live_rows, 0);
     }
 
     fn offsets(found: &PageLineItems) -> Vec<usize> {
